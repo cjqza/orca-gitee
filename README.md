@@ -22,8 +22,7 @@ Orca 右侧活动栏插件：读取 Gitee 企业未完成工作项、分配给�
 
 ### 安装方式
 
-本仓库目前没有配置 Git 远程，也没有版本标签，所以现在只能从本地文件夹安装。
-以后有了可访问的远程仓库，再用下面的 Git 方式。
+仓库已发布到 GitHub，可以按下面的任一方式安装。当前没有 `v0.1.0` 版本标签。
 
 #### 从本地文件夹安装
 
@@ -58,16 +57,16 @@ Orca 右侧活动栏插件：读取 Gitee 企业未完成工作项、分配给�
 
 #### 从 Git 仓库安装
 
-当前仓库没有配置远程（`git remote -v` 为空），也没有 `v0.1.0` 标签，所以暂时不能从
-Git 安装。仓库发布到可访问的 Git 地址并打上版本 tag 后，可以执行：
+仓库地址为 <https://github.com/cjqza/orca-gitee>。可以执行：
 
 ```sh
-orca plugin install <仓库地址>@v0.1.0
+orca plugin install https://github.com/cjqza/orca-gitee
 ```
 
-版本 tag 不存在时按 README 当前提交安装：Orca 会安装默认分支的最新提交，并固定到该
-commit；此时请确认该提交与 README 描述一致。首次安装同样需要
-`--approve <fingerprint>`。
+目前没有 `v0.1.0` 标签，因此按 README 当前提交安装：Orca 会安装默认分支（`master`）
+的最新提交，并固定到该 commit；此时请确认该提交与 README 描述一致。以后打了版本 tag，
+也可以写成 `orca plugin install https://github.com/cjqza/orca-gitee@v0.1.0`。首次安装
+同样需要 `--approve <fingerprint>`。
 
 ### 获取并配置 Gitee 私人令牌
 
