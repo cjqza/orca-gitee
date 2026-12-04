@@ -57,16 +57,23 @@ Orca 右侧活动栏插件：读取 Gitee 企业未完成工作项、分配给�
 
 #### 从 Git 仓库安装
 
-仓库地址为 <https://github.com/cjqza/orca-gitee>。可以执行：
+仓库已发布到 GitHub 和 Gitee：
+
+- GitHub：<https://github.com/cjqza/orca-gitee>
+- Gitee：<https://gitee.com/cenziang/orca-gitee>
+
+两个地址都可以直接安装：
 
 ```sh
 orca plugin install https://github.com/cjqza/orca-gitee
+# 或
+orca plugin install https://gitee.com/cenziang/orca-gitee
 ```
 
 目前没有 `v0.1.0` 标签，因此按 README 当前提交安装：Orca 会安装默认分支（`master`）
 的最新提交，并固定到该 commit；此时请确认该提交与 README 描述一致。以后打了版本 tag，
-也可以写成 `orca plugin install https://github.com/cjqza/orca-gitee@v0.1.0`。首次安装
-同样需要 `--approve <fingerprint>`。
+也可以写成 `orca plugin install <仓库地址>@v0.1.0`。首次安装同样需要
+`--approve <fingerprint>`。
 
 ### 获取并配置 Gitee 私人令牌
 
