@@ -1,64 +1,94 @@
 // `orca plugin test .` runs this in Node with the same runtime and checks Orca uses.
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
-import type { GiteeIssue, IssuesResult } from './protocol'
+import type { GiteeIssue, IssueView, IssuesResult } from './protocol'
+
+const ALICE = { id: '17474504', login: 'alice', name: 'Alice' }
+const BOB = { id: '900001', login: 'bob', name: 'Bob' }
 
 const OPEN_ISSUES: GiteeIssue[] = [
   {
     id: 'I1',
-    title: '升级 Gitee 工作台',
+    title: '未指派的工作项',
     state: 'open',
     priority: 'P0',
     updatedAt: '2026-12-03T08:00:00.000Z',
-    url: 'https://e.gitee.com/whxunw/issues/table?issue=I1'
+    url: 'https://e.gitee.com/whxunw/issues/table?issue=I1',
+    assignee: null
   },
   {
     id: 'I2',
-    title: '补充接口错误提示',
+    title: '我的工作项',
     state: 'open',
     priority: 'P2',
     updatedAt: '2026-12-02T08:00:00.000Z',
-    url: 'https://e.gitee.com/whxunw/issues/table?issue=I2'
+    url: 'https://e.gitee.com/whxunw/issues/table?issue=I2',
+    assignee: ALICE
+  },
+  {
+    id: 'I3',
+    title: '其他人的工作项',
+    state: 'open',
+    priority: 'P3',
+    updatedAt: '2026-12-01T08:00:00.000Z',
+    url: 'https://e.gitee.com/whxunw/issues/table?issue=I3',
+    assignee: BOB
+  }
+]
+
+const MINE_ISSUES: GiteeIssue[] = [
+  {
+    id: 'I2',
+    title: '我的工作项',
+    state: 'open',
+    priority: 'P2',
+    updatedAt: '2026-12-02T08:00:00.000Z',
+    url: 'https://e.gitee.com/whxunw/issues/table?issue=I2',
+    assignee: ALICE
   }
 ]
 
 const CLOSED_ISSUES: GiteeIssue[] = [
   {
-    id: 'I3',
-    title: '初始化插件骨架',
+    id: 'I4',
+    title: '已完成的工作项',
     state: 'closed',
     priority: 'P3',
     updatedAt: '2026-11-30T08:00:00.000Z',
-    url: 'https://e.gitee.com/whxunw/issues/table?issue=I3'
+    url: 'https://e.gitee.com/whxunw/issues/table?issue=I4',
+    assignee: ALICE
   }
 ]
 
 function configuredStatus() {
   return {
     configured: true,
-    username: null,
     enterprise: 'whxunw',
     protection: 'os-keyring' as const
   }
 }
 
-function listFor(state: 'open' | 'closed'): IssuesResult {
+function listFor(view: IssueView, overrides: Partial<IssuesResult> = {}): IssuesResult {
+  const items =
+    view === 'mine' ? MINE_ISSUES : view === 'closed' ? CLOSED_ISSUES : OPEN_ISSUES
   return {
     ok: true,
-    items: state === 'open' ? OPEN_ISSUES : CLOSED_ISSUES,
+    items,
     fetchedAt: 1_765_000_000_000,
     enterprise: 'whxunw',
-    assignee: 'alice',
-    filteredLocally: false
-  }
+    viewerId: ALICE.id,
+    viewerLogin: ALICE.login,
+    truncated: false,
+    filteredLocally: view === 'open',
+    ...overrides
+  } as IssuesResult
 }
 
-test('guides an unconfigured user, saves a token, then shows work items', async () => {
+test('guides an unconfigured user, saves a token, then shows assignees', async () => {
   const host = mockHost({
     requests: {
       'gitee.status': {
         configured: false,
-        username: null,
         enterprise: 'whxunw',
         protection: 'os-keyring'
       },
@@ -69,7 +99,7 @@ test('guides an unconfigured user, saves a token, then shows work items', async 
               ok: false,
               error: { code: 'invalid_token', message: '令牌无效或已过期。' }
             },
-      'gitee.issues': ({ state }) => listFor(state)
+      'gitee.issues': ({ view }) => listFor(view)
     }
   })
 
@@ -80,9 +110,12 @@ test('guides an unconfigured user, saves a token, then shows work items', async 
   await view.type({ label: '私人访问令牌' }, 'test-token')
   await view.press({ text: '保存并连接' })
 
-  assert.ok(view.find({ text: /升级 Gitee 工作台/ }))
-  assert.ok(view.find({ text: /补充接口错误提示/ }))
-  assert.ok(view.find({ text: /P0/ }))
+  assert.ok(view.find({ text: /未指派的工作项/ }))
+  assert.ok(view.find({ text: /我的工作项/ }))
+  assert.ok(view.find({ text: /其他人的工作项/ }))
+  assert.ok(view.find({ text: '未指派' }))
+  assert.ok(view.find({ text: '我' }))
+  assert.ok(view.find({ text: 'Bob' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
@@ -92,7 +125,7 @@ test('opens a work item in the browser only when pressed', async () => {
   const host = mockHost({
     requests: {
       'gitee.status': configuredStatus(),
-      'gitee.issues': ({ state }) => listFor(state)
+      'gitee.issues': ({ view }) => listFor(view)
     },
     results: {
       'shell.openExternal': { opened: true }
@@ -103,7 +136,7 @@ test('opens a work item in the browser only when pressed', async () => {
   // Loading alone must not open anything: shell.openExternal needs a user gesture.
   assert.deepEqual(host.callsOf('shell.openExternal'), [])
 
-  await view.press({ text: /升级 Gitee 工作台/ })
+  await view.press({ text: /未指派的工作项/ })
   assert.deepEqual(host.callsOf('shell.openExternal'), [
     { url: 'https://e.gitee.com/whxunw/issues/table?issue=I1' }
   ])
@@ -111,21 +144,61 @@ test('opens a work item in the browser only when pressed', async () => {
   await view.unmount()
 })
 
-test('switches between open and completed work items', async () => {
+test('switches between the three views', async () => {
   const host = mockHost({
     requests: {
       'gitee.status': configuredStatus(),
-      'gitee.issues': ({ state }) => listFor(state)
+      'gitee.issues': ({ view }) => listFor(view)
     }
   })
 
   const view = await mount(panel, { host })
-  assert.ok(view.find({ text: /升级 Gitee 工作台/ }))
+  assert.ok(view.find({ text: /未指派的工作项/ }))
+
+  await view.select({ label: '工作项状态' }, 'mine')
+  assert.ok(view.find({ text: /我的工作项/ }))
+  assert.equal(view.find({ text: /未指派的工作项/ }), null)
 
   await view.select({ label: '工作项状态' }, 'closed')
+  assert.ok(view.find({ text: /已完成的工作项/ }))
+  assert.equal(view.find({ text: /我的工作项/ }), null)
 
-  assert.ok(view.find({ text: /初始化插件骨架/ }))
-  assert.equal(view.find({ text: /升级 Gitee 工作台/ }), null)
+  await view.select({ label: '工作项状态' }, 'open')
+  assert.ok(view.find({ text: /未指派的工作项/ }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('shows a view-specific empty state', async () => {
+  const host = mockHost({
+    requests: {
+      'gitee.status': configuredStatus(),
+      'gitee.issues': ({ view }) => listFor(view, { items: [] })
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ label: '没有未完成的工作项' }))
+
+  await view.select({ label: '工作项状态' }, 'mine')
+  assert.ok(view.find({ label: '没有分配给你的工作项' }))
+
+  await view.select({ label: '工作项状态' }, 'closed')
+  assert.ok(view.find({ label: '没有已完成的工作项' }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('shows the 500-item cap when the worker reports truncation', async () => {
+  const host = mockHost({
+    requests: {
+      'gitee.status': configuredStatus(),
+      'gitee.issues': ({ view }) => listFor(view, { truncated: true })
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: /仅显示前 500 条/ }))
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
@@ -149,25 +222,6 @@ test('shows a readable token failure and offers to replace the token', async () 
   await view.press({ text: '更换令牌' })
   assert.ok(view.find({ label: '连接 Gitee 企业工作项' }))
   assert.ok(view.find({ text: '清除令牌' }))
-  assert.deepEqual(view.errors, [])
-  await view.unmount()
-})
-
-test('shows an empty state when the assigned list is empty', async () => {
-  const host = mockHost({
-    requests: {
-      'gitee.status': configuredStatus(),
-      'gitee.issues': ({ state }) => ({
-        ...listFor(state),
-        items: []
-      })
-    }
-  })
-
-  const view = await mount(panel, { host })
-  const empty = view.find({ label: '没有未完成的工作项' })
-  assert.ok(empty)
-  assert.match(String(empty?.props.description), /用户 alice 在企业 whxunw 下没有匹配的工作项/)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })

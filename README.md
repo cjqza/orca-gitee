@@ -1,6 +1,7 @@
 # Gitee 工作台
 
-Orca 右侧活动栏插件：读取指派给当前用户的 Gitee 企业工作项，并提供一个状态栏计数。
+Orca 右侧活动栏插件：读取 Gitee 企业未完成工作项、分配给你的任务和已完成工作项，
+并提供一个状态栏计数。
 
 - 侧边栏面板（`src/panel.tsx`，Orca components TSX）。
 - 插件自己的 Node worker（`src/worker.ts`，`trusted-worker`），调用 Gitee OpenAPI v5。
@@ -11,10 +12,16 @@ Orca 右侧活动栏插件：读取指派给当前用户的 Gitee 企业工作�
 
 - 未配置令牌时显示引导：在 gitee.com → 设置 → 私人令牌生成令牌，勾选
   **enterprises（企业）** 等读取用户、工作项所需的权限。
-- 已配置时显示「未完成 / 已完成」两个列表；每项显示标题、优先级和更新时间。
+- 已配置时显示三个视图：
+  - **未完成**：`state=open` 中未指派或责任人是自己的工作项。
+  - **我的任务**：责任人自己的未完成工作项。
+  - **已完成**：责任人自己的已完成工作项。
+- 每项显示标题、优先级、更新时间和责任人；责任人为自己显示「我」，未指派显示弱化的
+  「未指派」，其他人显示姓名。
 - 点击工作项在系统浏览器打开对应的 e.gitee.com 页面。
 - 加载中、接口错误、令牌失效都有可读状态；可重试或更换令牌。
-- 状态栏项显示未完成工作项数量，刷新后通过 `statusBar.update` 更新。
+- 状态栏项显示「未完成」视图的工作项数量，刷新后通过 `statusBar.update` 更新。
+- 最多读取 5 页（每页 100 条）；第 5 页仍满时面板底部提示「仅显示前 500 条」。
 - 只读：本插件不会创建、修改或关闭工作项，也不会登录任何网站。
 
 ## 安装与开发
@@ -41,8 +48,6 @@ orca plugin install . --approve <指纹>
 
 - **企业标识**：默认 `whxunw`，即 `e.gitee.com/whxunw/...` 和
   `/api/v5/enterprises/whxunw/...` 中的企业路径。
-- **Gitee 用户名**：留空时使用令牌所属用户（由 `GET /api/v5/user` 得到）；填写其他用户时，
-  插件会拉取工作项列表后按该登录名在本地过滤。
 
 ## 获取私人访问令牌
 
@@ -59,15 +64,21 @@ orca plugin install . --approve <指纹>
 worker 的调用顺序：
 
 1. `GET https://gitee.com/api/v5/user`，得到当前用户数字 `id` 与 `login`。
-2. `GET https://gitee.com/api/v5/enterprises/{enterprise}/issues`，参数只有
-   `state=open|closed`、`per_page=50` 和 `assignee={当前用户 id}`。
-   企业接口不接受 `sort` / `direction`，传了会返回 400 `sort does not have a valid value`；
-   接口默认排序即可。
-3. `assignee` 必须传数字用户 id；传 login 会返回 200 但静默过滤为空。若企业接口以
-   HTTP 400/422 拒绝 `assignee` 参数，则去掉该参数重新请求，并在本地按 `assignee.login`
-   过滤；配置的 Gitee 用户名不是令牌用户时也走本地过滤。接口响应不含负责人信息时不
-   做本地过滤。
-4. 归一化为 `{ id, title, state, priority, updatedAt, url }`。
+2. `GET https://gitee.com/api/v5/enterprises/{enterprise}/issues`，参数为
+   `state=open|closed`、`per_page=100`、`page=1..5`，以及按视图决定是否带
+   `assignee={当前用户 id}`。企业接口不接受 `sort` / `direction`，传了会返回 400
+   `sort does not have a valid value`；接口默认排序即可。
+3. 各视图的取数方式：
+   - **未完成**：不带 `assignee`，分页拉取 `state=open`，再本地保留
+     `assignee` 为空或 `assignee.id` 等于当前用户 id 的项。
+   - **我的任务**：带 `assignee={id}` 拉取 `state=open`。
+   - **已完成**：带 `assignee={id}` 拉取 `state=closed`。
+4. `assignee` 必须传数字用户 id；传 login 会返回 200 但静默过滤为空。若企业接口以
+   HTTP 400/422 拒绝 `assignee` 参数，则去掉该参数重新请求，并在本地按
+   `assignee.id` / `assignee.login` 过滤。
+5. 每页 100 条，最多 5 页；第 5 页仍满 100 条时标记截断，面板显示
+   「仅显示前 500 条」。
+6. 归一化为 `{ id, title, state, priority, updatedAt, url, assignee }`。
 
 优先级优先使用响应中的 `priority_human` / `issue_priority_detail.name`；缺失时回退到
 数字 `priority`（0–4，显示为 `P0`–`P4`）。数字到 P 级别的精确含义未由官方文档确认，
@@ -101,9 +112,9 @@ orca plugin shot <plugin-key> --panel gitee-workbench
 - **不能进入 Orca 的「任务」面板**：manifest 的 `contributes.taskSources` 是保留字段，
   必须为空；本插件只能提供自己的侧边栏面板和状态栏项。
 - 面板不能直接访问网络，也不能 iframe 嵌入 e.gitee.com；所有联网都由 worker 完成。
-- 仅读取前 50 条工作项，不做分页；状态栏计数因此最多统计这 50 条。
+- 只读取前 5 页（每页 100 条，共 500 条）；更多工作项需要在 Gitee 中查看。
 - v5 企业工作项接口是只读的（列表 / 详情 / 更新）；本插件只做列表读取。
 - 不同企业部署可能对 `assignee` 参数、权限范围和工作项 URL 的处理不同；遇到 403/404
   时请检查企业标识、令牌权限和当前用户是否属于该企业。
-- 工作项详情 URL 的 e.gitee.com 路径并非官方公开文档的一部分；插件优先使用接口返回的
-  e.gitee.com 链接，否则使用企业工作项列表地址。
+- 工作项详情 URL 的 e.gitee.com 路径并非官方公开文档的一部分；插件始终用解析出的
+  ident 构造 `issues/table?issue=...`，无法解析 ident 时回退到企业工作项列表。

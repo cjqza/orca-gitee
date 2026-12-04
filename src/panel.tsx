@@ -31,7 +31,7 @@ import type {
   GiteeError,
   GiteeErrorCode,
   GiteeIssue,
-  IssueState,
+  IssueView,
   StatusOutput
 } from './protocol'
 
@@ -44,10 +44,12 @@ const status = atom<StatusOutput | null>(null)
 const statusLoaded = atom(false)
 const statusError = atom<GiteeError | null>(null)
 const issues = atom<GiteeIssue[]>([])
-const tab = atom<IssueState>('open')
+const tab = atom<IssueView>('gitee.view', 'open', { persist: 'plugin' })
 const phase = atom<Phase>('loading')
 const error = atom<GiteeError | null>(null)
-const assignee = atom<string | null>(null)
+const viewerId = atom('')
+const viewerLogin = atom('')
+const truncated = atom(false)
 const tokenDraft = atom('')
 const saving = atom(false)
 const saveError = atom<string | null>(null)
@@ -110,6 +112,37 @@ function priorityTone(priority: string): Tone {
   return 'neutral'
 }
 
+type Responsible = {
+  label: string
+  kind: 'me' | 'none' | 'other'
+}
+
+function responsibleFor(issue: GiteeIssue, meId: string, meLogin: string): Responsible {
+  const assignee = issue.assignee
+  if (!assignee) return { label: '未指派', kind: 'none' }
+  const isMe =
+    (assignee.id !== '' && meId !== '' && assignee.id === meId) ||
+    (assignee.login !== '' &&
+      meLogin !== '' &&
+      assignee.login.toLowerCase() === meLogin.toLowerCase())
+  if (isMe) return { label: '我', kind: 'me' }
+  const label = assignee.name || assignee.login || assignee.id
+  return label ? { label, kind: 'other' } : { label: '未指派', kind: 'none' }
+}
+
+function emptyStateTitle(view: IssueView): string {
+  if (view === 'mine') return '没有分配给你的工作项'
+  if (view === 'closed') return '没有已完成的工作项'
+  return '没有未完成的工作项'
+}
+
+function emptyStateDescription(view: IssueView, enterprise: string, login: string): string {
+  if (view === 'open') {
+    return `企业 ${enterprise} 中没有未指派或由你负责的未完成工作项。`
+  }
+  return `用户 ${login || '—'} 在 ${view === 'mine' ? '未完成' : '已完成'}工作项中没有匹配项。`
+}
+
 async function loadStatus(): Promise<void> {
   set(statusLoaded, false)
   set(statusError, null)
@@ -128,7 +161,7 @@ async function loadStatus(): Promise<void> {
   }
 }
 
-async function loadIssues(nextState: IssueState): Promise<void> {
+async function loadIssues(nextView: IssueView): Promise<void> {
   const request = ++requestCounter
   set(phase, 'loading')
   set(error, null)
@@ -136,8 +169,8 @@ async function loadIssues(nextState: IssueState): Promise<void> {
   try {
     const result = await plugin.request(
       'gitee.issues',
-      { state: nextState },
-      { signal: panelSignal }
+      { view: nextView },
+      { signal: panelSignal, timeoutMs: 60_000 }
     )
     if (request !== requestCounter) return
     if (!result.ok) {
@@ -146,7 +179,9 @@ async function loadIssues(nextState: IssueState): Promise<void> {
       if (result.error.code === 'no_token') set(editingToken, true)
       return
     }
-    set(assignee, result.assignee)
+    set(viewerId, result.viewerId)
+    set(viewerLogin, result.viewerLogin)
+    set(truncated, result.truncated)
     set(issues, result.items)
     set(phase, result.items.length > 0 ? 'ready' : 'empty')
   } catch (failure) {
@@ -157,9 +192,10 @@ async function loadIssues(nextState: IssueState): Promise<void> {
 }
 
 function changeTab(value: string): void {
-  const nextState: IssueState = value === 'closed' ? 'closed' : 'open'
-  set(tab, nextState)
-  void loadIssues(nextState)
+  const nextView: IssueView =
+    value === 'mine' ? 'mine' : value === 'closed' ? 'closed' : 'open'
+  set(tab, nextView)
+  void loadIssues(nextView)
 }
 
 function refresh(): void {
@@ -219,7 +255,9 @@ async function clearToken(): Promise<void> {
     }
     set(status, result.status)
     set(issues, [])
-    set(assignee, null)
+    set(viewerId, '')
+    set(viewerLogin, '')
+    set(truncated, false)
     set(phase, 'empty')
     set(editingToken, false)
     set(tab, 'open')
@@ -285,7 +323,9 @@ export default function Panel(): OrcaNode {
   const currentError = read(error)
   const items = read(issues)
   const activeTab = read(tab)
-  const currentAssignee = read(assignee)
+  const meId = read(viewerId)
+  const meLogin = read(viewerLogin)
+  const isTruncated = read(truncated)
   const draft = read(tokenDraft)
   const isSaving = read(saving)
   const saveMessage = read(saveError)
@@ -434,9 +474,9 @@ export default function Panel(): OrcaNode {
     content = (
       <Stack gap="sm">
         <EmptyState
-          icon={activeTab === 'open' ? 'check' : 'layers'}
-          title={activeTab === 'open' ? '没有未完成的工作项' : '没有已完成的工作项'}
-          description={`用户 ${currentAssignee ?? '—'} 在企业 ${statusValue.enterprise} 下没有匹配的工作项。`}
+          icon={activeTab === 'closed' ? 'layers' : 'check'}
+          title={emptyStateTitle(activeTab)}
+          description={emptyStateDescription(activeTab, statusValue.enterprise, meLogin)}
         />
         <Row>
           <Button variant="outline" icon="refresh" onPress={refresh}>
@@ -451,6 +491,7 @@ export default function Panel(): OrcaNode {
         <List label="Gitee 工作项">
           {items.map((issue) => {
             const updated = updatedAtMs(issue.updatedAt)
+            const responsible = responsibleFor(issue, meId, meLogin)
             return (
               <ListItem
                 key={issue.id}
@@ -466,13 +507,25 @@ export default function Panel(): OrcaNode {
                     {updated === null ? '更新时间未知' : '更新于 '}
                     {updated === null ? null : <RelativeTime at={updated} format="short" />}
                   </Text>
+                  <Text
+                    size="xs"
+                    weight={responsible.kind === 'me' ? 'medium' : undefined}
+                    tone={responsible.kind === 'me' ? 'accent' : undefined}
+                    muted={responsible.kind === 'none'}
+                  >
+                    {responsible.label}
+                  </Text>
                 </Row>
               </ListItem>
             )
           })}
         </List>
-        <Text muted size="xs">
-          最多显示前 50 条 · 点击工作项在浏览器中打开
+        <Text
+          size="xs"
+          tone={isTruncated ? 'warning' : undefined}
+          muted={!isTruncated}
+        >
+          {isTruncated ? '仅显示前 500 条 · ' : ''}点击工作项在浏览器中打开
         </Text>
       </Stack>
     )
@@ -485,7 +538,7 @@ export default function Panel(): OrcaNode {
           <Heading level={2}>{STATUS_TITLE}</Heading>
           <Text muted size="xs">
             企业 {statusValue.enterprise}
-            {currentAssignee ? ` · 用户 ${currentAssignee}` : ''}
+            {meLogin ? ` · 用户 ${meLogin}` : ''}
           </Text>
         </Stack>
         <IconButton
@@ -497,6 +550,7 @@ export default function Panel(): OrcaNode {
       </Row>
       <Tabs label="工作项状态" value={activeTab} onChange={changeTab}>
         <Tab value="open" label="未完成" icon="activity" />
+        <Tab value="mine" label="我的任务" icon="agent" />
         <Tab value="closed" label="已完成" icon="check" />
       </Tabs>
       {actionMessage ? (

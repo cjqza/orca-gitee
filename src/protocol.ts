@@ -1,6 +1,10 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 
+/** The Gitee API's state filter. */
 export type IssueState = 'open' | 'closed'
+
+/** A panel view. The public open view also includes work items with no assignee. */
+export type IssueView = 'open' | 'mine' | 'closed'
 
 export type GiteeErrorCode =
   | 'no_token'
@@ -21,6 +25,12 @@ export type GiteeError = {
   message: string
 }
 
+export type IssueAssignee = {
+  id: string
+  login: string
+  name: string
+}
+
 /** One enterprise work item, normalized for the panel. */
 export type GiteeIssue = {
   id: string
@@ -29,6 +39,8 @@ export type GiteeIssue = {
   priority: string
   updatedAt: string
   url: string
+  /** Null when the work item has no responsible user. */
+  assignee: IssueAssignee | null
 }
 
 export type IssueListSuccess = {
@@ -36,9 +48,12 @@ export type IssueListSuccess = {
   items: GiteeIssue[]
   fetchedAt: number
   enterprise: string
-  /** The Gitee user the list was filtered or queried by. */
-  assignee: string
-  /** True when the assignee query was refused and filtering happened locally. */
+  /** The token user, used by the panel to render "我". */
+  viewerId: string
+  viewerLogin: string
+  /** True when the fifth page was full, so more than 500 items may exist. */
+  truncated: boolean
+  /** True when the result was filtered in the worker rather than by the API. */
   filteredLocally: boolean
 }
 
@@ -48,8 +63,6 @@ export type TokenProtection = 'os-keyring' | 'unavailable'
 
 export type StatusOutput = {
   configured: boolean
-  /** The username setting, when the person filled it in. */
-  username: string | null
   enterprise: string
   protection: TokenProtection
 }
@@ -64,13 +77,13 @@ export type ClearTokenResult =
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Token presence and the enterprise/username the worker will use. */
+    /** Token presence and the enterprise the worker will use. */
     'gitee.status': { output: StatusOutput }
     /** Validates and stores the personal access token in the plugin's encrypted secrets. */
     'gitee.saveToken': { input: { token: string }; output: SaveTokenResult }
     /** Removes the stored token. */
     'gitee.clearToken': { output: ClearTokenResult }
-    /** Fetches the current user's enterprise work items in one state. */
-    'gitee.issues': { input: { state: IssueState }; output: IssuesResult }
+    /** Fetches one view: public open, my open items, or my closed items. */
+    'gitee.issues': { input: { view: IssueView }; output: IssuesResult }
   }
 }

@@ -7,7 +7,9 @@ import type {
   GiteeError,
   GiteeErrorCode,
   GiteeIssue,
+  IssueAssignee,
   IssueState,
+  IssueView,
   IssuesResult,
   SaveTokenResult,
   StatusOutput,
@@ -18,7 +20,9 @@ const API_BASE = 'https://gitee.com/api/v5'
 const TOKEN_KEY = 'gitee.token'
 const STATUS_ITEM_ID = 'open-issues'
 const DEFAULT_ENTERPRISE = 'whxunw'
-const PAGE_SIZE = 50
+const PAGE_SIZE = 100
+const MAX_PAGES = 5
+const MAX_ITEMS = PAGE_SIZE * MAX_PAGES
 const REQUEST_TIMEOUT_MS = 15_000
 
 type RawIssue = Record<string, unknown>
@@ -179,19 +183,20 @@ async function getCurrentUser(
   return { id, login, name: asString(body.name) || login }
 }
 
-async function fetchEnterpriseIssues(
+async function fetchEnterpriseIssuePage(
   token: string,
   enterprise: string,
   state: IssueState,
-  assignee?: string
+  options: { assignee?: string; page: number }
 ): Promise<RawIssue[]> {
   // Gitee rejects `sort` and `direction` here with HTTP 400
   // ("sort does not have a valid value"), so only send the parameters it accepts.
   const query: Record<string, string> = {
     state,
-    per_page: String(PAGE_SIZE)
+    per_page: String(PAGE_SIZE),
+    page: String(options.page)
   }
-  if (assignee) query.assignee = assignee
+  if (options.assignee) query.assignee = options.assignee
 
   const body = await apiGet(`/enterprises/${encodeURIComponent(enterprise)}/issues`, token, query)
 
@@ -205,24 +210,66 @@ async function fetchEnterpriseIssues(
   return []
 }
 
-function assigneeLogin(issue: RawIssue): string {
-  const assignee = issue.assignee
-  if (isRecord(assignee)) {
-    return (
-      asString(assignee.login) ||
-      asString(assignee.username) ||
-      asString(assignee.name)
-    )
+/** Read at most five full pages (500 items); `truncated` means a sixth may exist. */
+async function fetchIssuePages(
+  token: string,
+  enterprise: string,
+  state: IssueState,
+  assignee?: string
+): Promise<{ items: RawIssue[]; truncated: boolean }> {
+  const items: RawIssue[] = []
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const batch = await fetchEnterpriseIssuePage(token, enterprise, state, { assignee, page })
+    items.push(...batch)
+    if (batch.length < PAGE_SIZE) return { items, truncated: false }
   }
-  return asString(assignee)
+  return { items, truncated: true }
 }
 
-/** Only filter when the payload actually carries assignee information. */
-function filterByAssignee(issues: RawIssue[], assignee: string): RawIssue[] {
-  const wanted = assignee.toLowerCase()
-  const hasAssigneeData = issues.some((issue) => assigneeLogin(issue) !== '')
-  if (!hasAssigneeData) return issues
-  return issues.filter((issue) => assigneeLogin(issue).toLowerCase() === wanted)
+function normalizedAssignee(issue: RawIssue): IssueAssignee | null {
+  const raw = issue.assignee
+  if (isRecord(raw)) {
+    const id = asId(raw.id)
+    const login = asString(raw.login) || asString(raw.username)
+    const name = asString(raw.name) || login
+    if (!id && !login && !name) return null
+    return { id, login, name: name || login || id }
+  }
+  if (typeof raw === 'string') {
+    const login = asString(raw)
+    return login ? { id: '', login, name: login } : null
+  }
+  return null
+}
+
+function isUnassigned(issue: RawIssue): boolean {
+  return normalizedAssignee(issue) === null
+}
+
+function isAssignedTo(issue: RawIssue, viewer: { id: string; login: string }): boolean {
+  const assignee = normalizedAssignee(issue)
+  if (!assignee) return false
+  if (assignee.id && viewer.id) return assignee.id === viewer.id
+  return (
+    assignee.login !== '' &&
+    viewer.login !== '' &&
+    assignee.login.toLowerCase() === viewer.login.toLowerCase()
+  )
+}
+
+/** Public open view: every open item with no responsible user or with the token user. */
+function filterPublicOpen(
+  issues: RawIssue[],
+  viewer: { id: string; login: string }
+): RawIssue[] {
+  return issues.filter((issue) => isUnassigned(issue) || isAssignedTo(issue, viewer))
+}
+
+function filterMine(
+  issues: RawIssue[],
+  viewer: { id: string; login: string }
+): RawIssue[] {
+  return issues.filter((issue) => isAssignedTo(issue, viewer))
 }
 
 function priorityText(issue: RawIssue): string {
@@ -303,7 +350,8 @@ function normalizeIssue(issue: RawIssue, enterprise: string, index: number): Git
     state,
     priority: priorityText(issue),
     updatedAt,
-    url: issueUrl(issue, enterprise)
+    url: issueUrl(issue, enterprise),
+    assignee: normalizedAssignee(issue)
   }
 }
 
@@ -338,7 +386,6 @@ async function buildStatus(orca: OrcaWorkerApi): Promise<StatusOutput> {
   ])
   return {
     configured: token !== '',
-    username: settingString(settings.username) || null,
     enterprise: settingString(settings.enterprise) || DEFAULT_ENTERPRISE,
     protection
   }
@@ -359,7 +406,7 @@ async function updateStatusBar(
   const tooltip =
     count === null
       ? `Gitee 未完成工作项：${error?.message ?? '尚未加载'}`
-      : `Gitee 未完成工作项：${count} 个（最多统计前 ${PAGE_SIZE} 条）`
+      : `Gitee 未完成工作项：${count} 个（最多统计前 ${MAX_ITEMS} 条）`
   const tone = count === null ? (hasTokenError ? 'neutral' : 'warning') : count > 0 ? 'accent' : 'neutral'
 
   try {
@@ -376,7 +423,7 @@ async function updateStatusBar(
   }
 }
 
-async function loadIssueList(orca: OrcaWorkerApi, state: IssueState): Promise<IssuesResult> {
+async function loadIssueList(orca: OrcaWorkerApi, view: IssueView): Promise<IssuesResult> {
   try {
     const token = await readToken(orca)
     if (!token) {
@@ -384,58 +431,65 @@ async function loadIssueList(orca: OrcaWorkerApi, state: IssueState): Promise<Is
         code: 'no_token',
         message: '尚未配置 Gitee 私人访问令牌。请先生成令牌并保存。'
       }
-      if (state === 'open') await updateStatusBar(orca, null, error)
+      if (view === 'open') await updateStatusBar(orca, null, error)
       return { ok: false, error }
     }
 
     const settings = await orca.settings.get()
     const enterprise = settingString(settings.enterprise) || DEFAULT_ENTERPRISE
-    const configuredUser = settingString(settings.username)
     const user = await getCurrentUser(token)
-    const filterLogin = configuredUser || user.login
-    const queryOwnUser = filterLogin.toLowerCase() === user.login.toLowerCase()
+    const viewer = { id: user.id, login: user.login }
 
     let raw: RawIssue[]
+    let truncated = false
     let filteredLocally = false
-    if (queryOwnUser) {
+
+    if (view === 'open') {
+      // Public open view: page through all open items, then keep the ones with no responsible
+      // user or with the token user.
+      const pages = await fetchIssuePages(token, enterprise, 'open')
+      raw = filterPublicOpen(pages.items, viewer)
+      truncated = pages.truncated
+      filteredLocally = true
+    } else {
+      const state: IssueState = view === 'closed' ? 'closed' : 'open'
       try {
         // Gitee's assignee parameter takes the numeric user id from GET /user; a login is
         // accepted with HTTP 200 but silently filters everything out.
-        raw = await fetchEnterpriseIssues(token, enterprise, state, user.id)
+        const pages = await fetchIssuePages(token, enterprise, state, viewer.id)
+        raw = pages.items
+        truncated = pages.truncated
       } catch (failure) {
         const parameterRefused =
           failure instanceof ApiFailure &&
           (failure.httpStatus === 400 || failure.httpStatus === 422)
         if (!parameterRefused) throw failure
 
-        // Some enterprise deployments reject assignee as a query parameter. Fetch the page
-        // without it, then filter locally by the login.
-        raw = await fetchEnterpriseIssues(token, enterprise, state)
+        // Some enterprise deployments reject assignee as a query parameter. Fetch the pages
+        // without it, then keep only the token user's items.
+        const pages = await fetchIssuePages(token, enterprise, state)
+        raw = filterMine(pages.items, viewer)
+        truncated = pages.truncated
         filteredLocally = true
-        raw = filterByAssignee(raw, filterLogin)
       }
-    } else {
-      // The numeric assignee filter only names the token's own user. For a different configured
-      // login, fetch without it and filter the page locally.
-      raw = await fetchEnterpriseIssues(token, enterprise, state)
-      filteredLocally = true
-      raw = filterByAssignee(raw, filterLogin)
     }
 
     const items = raw.map((issue, index) => normalizeIssue(issue, enterprise, index))
-    if (state === 'open') await updateStatusBar(orca, items.length)
+    if (view === 'open') await updateStatusBar(orca, items.length)
 
     return {
       ok: true,
       items,
       fetchedAt: Date.now(),
       enterprise,
-      assignee: filterLogin,
+      viewerId: viewer.id,
+      viewerLogin: viewer.login,
+      truncated,
       filteredLocally
     }
   } catch (failure) {
     const error = toPublicError(failure)
-    if (state === 'open') await updateStatusBar(orca, null, error)
+    if (view === 'open') await updateStatusBar(orca, null, error)
     return { ok: false, error }
   }
 }
@@ -514,8 +568,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('gitee.saveToken', ({ token }) => saveToken(orca, token))
   orca.panels.handle('gitee.clearToken', () => clearToken(orca))
   orca.panels.handle('gitee.issues', (input) => {
-    const state: IssueState = input?.state === 'closed' ? 'closed' : 'open'
-    return loadIssueList(orca, state)
+    const view: IssueView =
+      input?.view === 'mine' ? 'mine' : input?.view === 'closed' ? 'closed' : 'open'
+    return loadIssueList(orca, view)
   })
 
   // The worker is kept running because of the status bar item; refresh its count on start.
