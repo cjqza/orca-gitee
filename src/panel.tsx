@@ -9,12 +9,14 @@ import {
   Heading,
   IconButton,
   Input,
+  KeyValue,
   List,
   ListItem,
   plugin,
   read,
   RelativeTime,
   Row,
+  Select,
   Separator,
   set,
   shell,
@@ -31,12 +33,20 @@ import type {
   GiteeError,
   GiteeErrorCode,
   GiteeIssue,
+  IssueAssignee,
+  IssueDetail,
+  IssueStateValue,
   IssueView,
   StatusOutput
 } from './protocol'
 
 const TOKEN_PAGE = 'https://gitee.com/profile/personal_access_tokens'
 const STATUS_TITLE = 'Gitee 工作台'
+const STATE_OPTIONS = [
+  { value: 'open', label: '待处理 (open)' },
+  { value: 'progressing', label: '进行中 (progressing)' },
+  { value: 'closed', label: '已完成 (closed)' }
+] as const
 
 type Phase = 'loading' | 'ready' | 'empty' | 'error'
 
@@ -50,6 +60,15 @@ const error = atom<GiteeError | null>(null)
 const viewerId = atom('')
 const viewerLogin = atom('')
 const truncated = atom(false)
+const detailNumber = atom('gitee.detail', '', { persist: 'plugin' })
+const detail = atom<IssueDetail | null>(null)
+const detailPhase = atom<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const detailError = atom<GiteeError | null>(null)
+const selectedState = atom<IssueStateValue>('open')
+// Persisted so a check scenario can render the disabled "saving" state; a stale value is
+// cleared whenever a detail is opened or the person goes back to the list.
+const savingState = atom('gitee.saving', false, { persist: 'plugin' })
+const stateSaveError = atom<string | null>(null)
 const tokenDraft = atom('')
 const saving = atom(false)
 const saveError = atom<string | null>(null)
@@ -58,6 +77,7 @@ const actionError = atom<string | null>(null)
 
 /** Bumped for each list request so a slow answer cannot overwrite a newer one. */
 let requestCounter = 0
+let detailRequestCounter = 0
 let panelSignal: AbortSignal | undefined
 
 function toGiteeError(failure: unknown): GiteeError {
@@ -84,7 +104,7 @@ function errorTitle(code: GiteeErrorCode): string {
     case 'forbidden':
       return '没有访问权限'
     case 'not_found':
-      return '找不到企业'
+      return '找不到企业或工作项'
     case 'rate_limited':
       return '请求过于频繁'
     case 'network_error':
@@ -117,8 +137,11 @@ type Responsible = {
   kind: 'me' | 'none' | 'other'
 }
 
-function responsibleFor(issue: GiteeIssue, meId: string, meLogin: string): Responsible {
-  const assignee = issue.assignee
+function responsibleFor(
+  assignee: IssueAssignee | null,
+  meId: string,
+  meLogin: string
+): Responsible {
   if (!assignee) return { label: '未指派', kind: 'none' }
   const isMe =
     (assignee.id !== '' && meId !== '' && assignee.id === meId) ||
@@ -128,6 +151,45 @@ function responsibleFor(issue: GiteeIssue, meId: string, meLogin: string): Respo
   if (isMe) return { label: '我', kind: 'me' }
   const label = assignee.name || assignee.login || assignee.id
   return label ? { label, kind: 'other' } : { label: '未指派', kind: 'none' }
+}
+
+function stateLabel(state: string): string {
+  if (state === 'open') return '待处理'
+  if (state === 'progressing') return '进行中'
+  if (state === 'closed') return '已完成'
+  return state || '未知'
+}
+
+function stateTone(state: string): Tone {
+  if (state === 'progressing') return 'accent'
+  if (state === 'closed') return 'success'
+  return 'neutral'
+}
+
+function selectableState(state: string): IssueStateValue {
+  return state === 'progressing' || state === 'closed' ? state : 'open'
+}
+
+function shortDate(value: string | null): string {
+  if (!value) return ''
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value)
+  if (match) return `${match[2]}-${match[3]}`
+  const parsed = new Date(value)
+  if (!Number.isFinite(parsed.getTime())) return ''
+  return `${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`
+}
+
+function planLabel(startedAt: string | null, deadline: string | null): string {
+  const start = shortDate(startedAt)
+  const due = shortDate(deadline)
+  if (start && due) return start === due ? start : `${start} ~ ${due}`
+  if (due) return due
+  if (start) return start
+  return '未设计划'
+}
+
+function hasPlan(startedAt: string | null, deadline: string | null): boolean {
+  return shortDate(startedAt) !== '' || shortDate(deadline) !== ''
 }
 
 function emptyStateTitle(view: IssueView): string {
@@ -151,7 +213,11 @@ async function loadStatus(): Promise<void> {
     set(status, next)
     set(statusLoaded, true)
     if (next.configured) {
-      await loadIssues(read(tab))
+      const number = read(detailNumber)
+      await Promise.all([
+        loadIssues(read(tab)),
+        number ? loadDetail(number) : Promise.resolve()
+      ])
     } else {
       set(phase, 'empty')
     }
@@ -200,6 +266,82 @@ function changeTab(value: string): void {
 
 function refresh(): void {
   void loadIssues(read(tab))
+}
+
+async function loadDetail(number: string): Promise<void> {
+  const request = ++detailRequestCounter
+  set(detailPhase, 'loading')
+  set(detailError, null)
+  try {
+    const result = await plugin.request(
+      'gitee.issueDetail',
+      { number },
+      { signal: panelSignal, timeoutMs: 30_000 }
+    )
+    if (request !== detailRequestCounter) return
+    if (!result.ok) {
+      set(detailError, result.error)
+      set(detailPhase, 'error')
+      return
+    }
+    set(detail, result.detail)
+    set(detailNumber, result.detail.number || number)
+    set(selectedState, selectableState(result.detail.state))
+    set(detailPhase, 'ready')
+  } catch (failure) {
+    if (request !== detailRequestCounter) return
+    set(detailError, toGiteeError(failure))
+    set(detailPhase, 'error')
+  }
+}
+
+function openDetail(number: string): void {
+  if (!number) {
+    set(actionError, '无法解析工作项编号，不能打开详情。')
+    return
+  }
+  set(savingState, false)
+  set(stateSaveError, null)
+  set(detailNumber, number)
+  set(detail, null)
+  set(detailPhase, 'loading')
+  void loadDetail(number)
+}
+
+function backToList(): void {
+  detailRequestCounter++
+  set(detailNumber, '')
+  set(detail, null)
+  set(detailPhase, 'idle')
+  set(detailError, null)
+  set(stateSaveError, null)
+  set(savingState, false)
+}
+
+async function saveState(): Promise<void> {
+  const number = read(detailNumber)
+  if (!number || read(savingState)) return
+  set(savingState, true)
+  set(stateSaveError, null)
+  try {
+    const result = await plugin.request(
+      'gitee.setIssueState',
+      { number, state: read(selectedState) },
+      { signal: panelSignal, timeoutMs: 30_000 }
+    )
+    if (!result.ok) {
+      set(stateSaveError, result.error.message)
+      return
+    }
+    // The person may have returned to the list while the request was in flight.
+    if (read(detailNumber) !== number) return
+    await loadDetail(number)
+    void loadIssues(read(tab))
+  } catch (failure) {
+    set(stateSaveError, toGiteeError(failure).message)
+  } finally {
+    set(savingState, false)
+  }
 }
 
 async function openExternal(url: string): Promise<void> {
@@ -261,6 +403,13 @@ async function clearToken(): Promise<void> {
     set(phase, 'empty')
     set(editingToken, false)
     set(tab, 'open')
+    detailRequestCounter++
+    set(detailNumber, '')
+    set(detail, null)
+    set(detailPhase, 'idle')
+    set(detailError, null)
+    set(stateSaveError, null)
+    set(savingState, false)
   } catch (failure) {
     set(saveError, toGiteeError(failure).message)
   } finally {
@@ -326,6 +475,13 @@ export default function Panel(): OrcaNode {
   const meId = read(viewerId)
   const meLogin = read(viewerLogin)
   const isTruncated = read(truncated)
+  const activeDetailNumber = read(detailNumber)
+  const currentDetail = read(detail)
+  const currentDetailPhase = read(detailPhase)
+  const currentDetailError = read(detailError)
+  const draftState = read(selectedState)
+  const isSavingState = read(savingState)
+  const saveStateMessage = read(stateSaveError)
   const draft = read(tokenDraft)
   const isSaving = read(saving)
   const saveMessage = read(saveError)
@@ -459,6 +615,120 @@ export default function Panel(): OrcaNode {
     )
   }
 
+  if (activeDetailNumber) {
+    let detailContent: OrcaNode
+    if (currentDetailPhase === 'loading' && !currentDetail) {
+      detailContent = <LoadingBlock text="正在加载工作项详情…" />
+    } else if (currentDetailPhase === 'error' && currentDetailError) {
+      detailContent = (
+        <ErrorBlock
+          error={currentDetailError}
+          onRetry={() => {
+            void loadDetail(activeDetailNumber)
+          }}
+        />
+      )
+    } else if (currentDetail) {
+      const responsible = responsibleFor(currentDetail.assignee, meId, meLogin)
+      const lines = currentDetail.body.length > 0 ? currentDetail.body.split(/\r?\n/) : []
+      detailContent = (
+        <Stack gap="md">
+          <Stack gap="xs">
+            <Text muted size="xs">
+              {currentDetail.number}
+            </Text>
+            <Heading level={2}>{currentDetail.title}</Heading>
+          </Stack>
+          <KeyValue
+            label="工作项信息"
+            items={[
+              { label: '编号', value: currentDetail.number, code: true },
+              { label: '项目', value: currentDetail.programName ?? '未关联项目' },
+              { label: '责任人', value: responsible.label },
+              {
+                label: '计划时间',
+                value: planLabel(currentDetail.planStartedAt, currentDetail.deadline)
+              },
+              { label: '状态', value: currentDetail.stateLabel }
+            ]}
+          />
+          <Separator />
+          <Stack gap="xs">
+            <Text weight="semibold" size="sm">
+              修改状态
+            </Text>
+            <Select
+              label="状态"
+              value={draftState}
+              options={STATE_OPTIONS}
+              disabled={isSavingState}
+              onChange={(value) => set(selectedState, selectableState(value))}
+            />
+            <Row>
+              <Button
+                icon="check"
+                disabled={isSavingState}
+                onPress={() => {
+                  void saveState()
+                }}
+              >
+                {isSavingState ? '正在保存…' : '保存状态'}
+              </Button>
+            </Row>
+            {saveStateMessage ? (
+              <Callout tone="danger" icon="error" title="状态保存失败">
+                <Text size="sm">{saveStateMessage}</Text>
+              </Callout>
+            ) : null}
+          </Stack>
+          <Separator />
+          <Stack gap="xs">
+            <Text weight="semibold" size="sm">
+              描述
+            </Text>
+            {lines.length === 0 ? (
+              <Text muted size="sm">
+                暂无描述
+              </Text>
+            ) : (
+              <Stack gap="none">
+                {lines.map((line, index) => (
+                  <Text key={index} size="sm">
+                    {line || ' '}
+                  </Text>
+                ))}
+              </Stack>
+            )}
+          </Stack>
+        </Stack>
+      )
+    } else {
+      detailContent = <LoadingBlock text="正在加载工作项详情…" />
+    }
+
+    return (
+      <Stack gap="md">
+        <Row justify="between" align="center">
+          <Button variant="ghost" onPress={backToList}>
+            返回列表
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            icon="open-external"
+            disabled={!currentDetail}
+            onPress={() => {
+              if (currentDetail) void openExternal(currentDetail.url)
+            }}
+          >
+            在浏览器打开
+          </Button>
+        </Row>
+        {detailContent}
+      </Stack>
+    )
+  }
+
   let content: OrcaNode
   if (currentPhase === 'loading') {
     content = <LoadingBlock text="正在加载工作项…" />
@@ -491,31 +761,41 @@ export default function Panel(): OrcaNode {
         <List label="Gitee 工作项">
           {items.map((issue) => {
             const updated = updatedAtMs(issue.updatedAt)
-            const responsible = responsibleFor(issue, meId, meLogin)
+            const responsible = responsibleFor(issue.assignee, meId, meLogin)
+            const planned = hasPlan(issue.planStartedAt, issue.deadline)
             return (
               <ListItem
                 key={issue.id}
                 title={issue.title}
                 icon={issue.state === 'closed' ? 'check' : 'file-text'}
-                onPress={() => {
-                  void openExternal(issue.url)
-                }}
+                onPress={() => openDetail(issue.number)}
               >
-                <Row gap="sm" align="center" wrap>
-                  <Badge tone={priorityTone(issue.priority)}>{issue.priority || '—'}</Badge>
-                  <Text muted size="xs">
-                    {updated === null ? '更新时间未知' : '更新于 '}
-                    {updated === null ? null : <RelativeTime at={updated} format="short" />}
-                  </Text>
-                  <Text
-                    size="xs"
-                    weight={responsible.kind === 'me' ? 'medium' : undefined}
-                    tone={responsible.kind === 'me' ? 'accent' : undefined}
-                    muted={responsible.kind === 'none'}
-                  >
-                    {responsible.label}
-                  </Text>
-                </Row>
+                <Stack gap="xs">
+                  <Row gap="sm" align="center" wrap>
+                    <Badge tone={stateTone(issue.state)}>{stateLabel(issue.state)}</Badge>
+                    <Badge tone={priorityTone(issue.priority)}>{issue.priority || '—'}</Badge>
+                    <Text muted size="xs">
+                      {updated === null ? '更新时间未知' : '更新于 '}
+                      {updated === null ? null : <RelativeTime at={updated} format="short" />}
+                    </Text>
+                    <Text
+                      size="xs"
+                      weight={responsible.kind === 'me' ? 'medium' : undefined}
+                      tone={responsible.kind === 'me' ? 'accent' : undefined}
+                      muted={responsible.kind === 'none'}
+                    >
+                      {responsible.label}
+                    </Text>
+                  </Row>
+                  <Row gap="sm" align="center" wrap>
+                    <Text muted={!issue.programName} size="xs">
+                      项目 {issue.programName ?? '未关联项目'}
+                    </Text>
+                    <Text muted={!planned} size="xs">
+                      计划 {planLabel(issue.planStartedAt, issue.deadline)}
+                    </Text>
+                  </Row>
+                </Stack>
               </ListItem>
             )
           })}
@@ -525,7 +805,7 @@ export default function Panel(): OrcaNode {
           tone={isTruncated ? 'warning' : undefined}
           muted={!isTruncated}
         >
-          {isTruncated ? '仅显示前 500 条 · ' : ''}点击工作项在浏览器中打开
+          {isTruncated ? '仅显示前 500 条 · ' : ''}点击工作项查看详情
         </Text>
       </Stack>
     )
@@ -554,7 +834,7 @@ export default function Panel(): OrcaNode {
         <Tab value="closed" label="已完成" icon="check" />
       </Tabs>
       {actionMessage ? (
-        <Callout tone="danger" icon="error" title="无法打开链接">
+        <Callout tone="danger" icon="error" title="操作失败">
           <Text size="sm">{actionMessage}</Text>
         </Callout>
       ) : null}

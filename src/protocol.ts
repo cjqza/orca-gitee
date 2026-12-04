@@ -31,9 +31,14 @@ export type IssueAssignee = {
   name: string
 }
 
+/** A status the panel may set through PATCH (the list GET uses open/closed only). */
+export type IssueStateValue = 'open' | 'progressing' | 'closed'
+
 /** One enterprise work item, normalized for the panel. */
 export type GiteeIssue = {
   id: string
+  /** The work item number used by the detail and update endpoints, e.g. IL0571. */
+  number: string
   title: string
   state: string
   priority: string
@@ -41,7 +46,31 @@ export type GiteeIssue = {
   url: string
   /** Null when the work item has no responsible user. */
   assignee: IssueAssignee | null
+  programName: string | null
+  planStartedAt: string | null
+  deadline: string | null
 }
+
+export type IssueDetail = {
+  number: string
+  title: string
+  state: string
+  /** The state name Gitee reports, or a Chinese fallback. */
+  stateLabel: string
+  programName: string | null
+  assignee: IssueAssignee | null
+  planStartedAt: string | null
+  deadline: string | null
+  /** Plain text; empty when Gitee has no description. */
+  body: string
+  url: string
+}
+
+export type DetailResult =
+  | { ok: true; detail: IssueDetail }
+  | { ok: false; error: GiteeError }
+
+export type SaveStateResult = { ok: true } | { ok: false; error: GiteeError }
 
 export type IssueListSuccess = {
   ok: true
@@ -85,5 +114,12 @@ declare module 'orca' {
     'gitee.clearToken': { output: ClearTokenResult }
     /** Fetches one view: public open, my open items, or my closed items. */
     'gitee.issues': { input: { view: IssueView }; output: IssuesResult }
+    /** Fetches one work item's detail by its number (e.g. IL0571). */
+    'gitee.issueDetail': { input: { number: string }; output: DetailResult }
+    /** Sets one work item's state with a form-encoded PATCH. */
+    'gitee.setIssueState': {
+      input: { number: string; state: IssueStateValue }
+      output: SaveStateResult
+    }
   }
 }

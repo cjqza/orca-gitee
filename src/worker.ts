@@ -4,13 +4,17 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   ClearTokenResult,
+  DetailResult,
   GiteeError,
   GiteeErrorCode,
   GiteeIssue,
   IssueAssignee,
+  IssueDetail,
   IssueState,
+  IssueStateValue,
   IssueView,
   IssuesResult,
+  SaveStateResult,
   SaveTokenResult,
   StatusOutput,
   TokenProtection
@@ -86,30 +90,7 @@ function networkMessage(error: unknown): string {
   return '无法连接 gitee.com，请检查网络后重试。'
 }
 
-/**
- * GET a JSON document from Gitee. A non-2xx answer becomes an ApiFailure with a code the panel
- * can present; the token never appears in a message or a log line.
- */
-async function apiGet(
-  path: string,
-  token: string,
-  query: Record<string, string> = {}
-): Promise<unknown> {
-  const url = new URL(`${API_BASE}${path}`)
-  for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
-  url.searchParams.set('access_token', token)
-
-  let response: Response
-  try {
-    response = await fetch(url.toString(), {
-      method: 'GET',
-      headers: { Accept: 'application/json', 'User-Agent': 'orca-gitee-workbench/0.1.0' },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-    })
-  } catch (error) {
-    throw new ApiFailure('network_error', networkMessage(error))
-  }
-
+async function readApiResponse(response: Response): Promise<unknown> {
   let text = ''
   try {
     text = await response.text()
@@ -145,7 +126,7 @@ async function apiGet(
     if (status === 404) {
       throw new ApiFailure(
         'not_found',
-        withUpstream('找不到该企业，请检查「企业标识」设置与当前用户的访问权限。', body),
+        withUpstream('找不到该企业或工作项，请检查企业标识、工作项编号与访问权限。', body),
         status
       )
     }
@@ -163,6 +144,62 @@ async function apiGet(
   }
 
   return body
+}
+
+/**
+ * GET a JSON document from Gitee. A non-2xx answer becomes an ApiFailure with a code the panel
+ * can present; the token never appears in a message or a log line.
+ */
+async function apiGet(
+  path: string,
+  token: string,
+  query: Record<string, string> = {}
+): Promise<unknown> {
+  const url = new URL(`${API_BASE}${path}`)
+  for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
+  url.searchParams.set('access_token', token)
+
+  let response: Response
+  try {
+    response = await fetch(url.toString(), {
+      method: 'GET',
+      headers: { Accept: 'application/json', 'User-Agent': 'orca-gitee-workbench/0.1.0' },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    })
+  } catch (error) {
+    throw new ApiFailure('network_error', networkMessage(error))
+  }
+
+  return readApiResponse(response)
+}
+
+/** PATCH an issue with a form body; the access token travels in the body, never the URL. */
+async function apiPatchForm(
+  path: string,
+  token: string,
+  form: Record<string, string>
+): Promise<unknown> {
+  const body = new URLSearchParams()
+  body.set('access_token', token)
+  for (const [key, value] of Object.entries(form)) body.set(key, value)
+
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: 'PATCH',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': 'orca-gitee-workbench/0.1.0'
+      },
+      body: body.toString(),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    })
+  } catch (error) {
+    throw new ApiFailure('network_error', networkMessage(error))
+  }
+
+  return readApiResponse(response)
 }
 
 async function getCurrentUser(
@@ -187,16 +224,15 @@ async function fetchEnterpriseIssuePage(
   token: string,
   enterprise: string,
   state: IssueState,
-  options: { assignee?: string; page: number }
+  page: number
 ): Promise<RawIssue[]> {
   // Gitee rejects `sort` and `direction` here with HTTP 400
   // ("sort does not have a valid value"), so only send the parameters it accepts.
   const query: Record<string, string> = {
     state,
     per_page: String(PAGE_SIZE),
-    page: String(options.page)
+    page: String(page)
   }
-  if (options.assignee) query.assignee = options.assignee
 
   const body = await apiGet(`/enterprises/${encodeURIComponent(enterprise)}/issues`, token, query)
 
@@ -214,12 +250,11 @@ async function fetchEnterpriseIssuePage(
 async function fetchIssuePages(
   token: string,
   enterprise: string,
-  state: IssueState,
-  assignee?: string
+  state: IssueState
 ): Promise<{ items: RawIssue[]; truncated: boolean }> {
   const items: RawIssue[] = []
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const batch = await fetchEnterpriseIssuePage(token, enterprise, state, { assignee, page })
+    const batch = await fetchEnterpriseIssuePage(token, enterprise, state, page)
     items.push(...batch)
     if (batch.length < PAGE_SIZE) return { items, truncated: false }
   }
@@ -255,6 +290,31 @@ function isAssignedTo(issue: RawIssue, viewer: { id: string; login: string }): b
     viewer.login !== '' &&
     assignee.login.toLowerCase() === viewer.login.toLowerCase()
   )
+}
+
+function programNameOf(issue: RawIssue): string | null {
+  const program = issue.program
+  if (isRecord(program)) {
+    const name = asString(program.name) || asString(program.title)
+    if (name) return name
+  }
+  return asString(issue.program_name) || null
+}
+
+function stateLabelFromState(state: string): string {
+  if (state === 'open') return '待处理'
+  if (state === 'progressing') return '进行中'
+  if (state === 'closed') return '已完成'
+  return state || '未知'
+}
+
+function stateLabelOf(issue: RawIssue): string {
+  for (const candidate of [issue.issue_state_detail, issue.issue_state]) {
+    if (!isRecord(candidate)) continue
+    const name = asString(candidate.title) || asString(candidate.name)
+    if (name) return name
+  }
+  return stateLabelFromState(asString(issue.state))
 }
 
 /** Public open view: every open item with no responsible user or with the token user. */
@@ -321,17 +381,20 @@ function issueIdent(issue: RawIssue): string {
   )
 }
 
+function issueUrlForNumber(number: string, enterprise: string): string {
+  const base = `https://e.gitee.com/${encodeURIComponent(enterprise)}`
+  return number
+    ? `${base}/issues/table?issue=${encodeURIComponent(number)}`
+    : `${base}/issues`
+}
+
 /**
  * The browser URL for one work item. The API's `html_url` points at gitee.com and returns 401
  * when logged out, so always open the e.gitee.com issue table built from the ident. Without an
  * ident, fall back to the enterprise issue list.
  */
 function issueUrl(issue: RawIssue, enterprise: string): string {
-  const ident = issueIdent(issue)
-  const base = `https://e.gitee.com/${encodeURIComponent(enterprise)}`
-  return ident
-    ? `${base}/issues/table?issue=${encodeURIComponent(ident)}`
-    : `${base}/issues`
+  return issueUrlForNumber(issueIdent(issue), enterprise)
 }
 
 function normalizeIssue(issue: RawIssue, enterprise: string, index: number): GiteeIssue {
@@ -346,12 +409,37 @@ function normalizeIssue(issue: RawIssue, enterprise: string, index: number): Git
 
   return {
     id,
+    number: issueIdent(issue),
     title,
     state,
     priority: priorityText(issue),
     updatedAt,
     url: issueUrl(issue, enterprise),
-    assignee: normalizedAssignee(issue)
+    assignee: normalizedAssignee(issue),
+    programName: programNameOf(issue),
+    planStartedAt: asString(issue.plan_started_at) || null,
+    deadline: asString(issue.deadline) || null
+  }
+}
+
+function normalizeDetail(
+  issue: RawIssue,
+  enterprise: string,
+  fallbackNumber: string
+): IssueDetail {
+  const number = asId(issue.number) || issueIdent(issue) || fallbackNumber
+  const state = asString(issue.state)
+  return {
+    number,
+    title: asString(issue.title) || '（无标题）',
+    state,
+    stateLabel: stateLabelOf(issue),
+    programName: programNameOf(issue),
+    assignee: normalizedAssignee(issue),
+    planStartedAt: asString(issue.plan_started_at) || null,
+    deadline: asString(issue.deadline) || null,
+    body: typeof issue.body === 'string' ? issue.body : '',
+    url: issueUrlForNumber(number, enterprise)
   }
 }
 
@@ -442,7 +530,6 @@ async function loadIssueList(orca: OrcaWorkerApi, view: IssueView): Promise<Issu
 
     let raw: RawIssue[]
     let truncated = false
-    let filteredLocally = false
 
     if (view === 'open') {
       // Public open view: page through all open items, then keep the ones with no responsible
@@ -450,28 +537,13 @@ async function loadIssueList(orca: OrcaWorkerApi, view: IssueView): Promise<Issu
       const pages = await fetchIssuePages(token, enterprise, 'open')
       raw = filterPublicOpen(pages.items, viewer)
       truncated = pages.truncated
-      filteredLocally = true
     } else {
+      // The API's `assignee` query parameter is not reliable in this enterprise (a numeric id
+      // returns unassigned items), so always page by state and filter locally.
       const state: IssueState = view === 'closed' ? 'closed' : 'open'
-      try {
-        // Gitee's assignee parameter takes the numeric user id from GET /user; a login is
-        // accepted with HTTP 200 but silently filters everything out.
-        const pages = await fetchIssuePages(token, enterprise, state, viewer.id)
-        raw = pages.items
-        truncated = pages.truncated
-      } catch (failure) {
-        const parameterRefused =
-          failure instanceof ApiFailure &&
-          (failure.httpStatus === 400 || failure.httpStatus === 422)
-        if (!parameterRefused) throw failure
-
-        // Some enterprise deployments reject assignee as a query parameter. Fetch the pages
-        // without it, then keep only the token user's items.
-        const pages = await fetchIssuePages(token, enterprise, state)
-        raw = filterMine(pages.items, viewer)
-        truncated = pages.truncated
-        filteredLocally = true
-      }
+      const pages = await fetchIssuePages(token, enterprise, state)
+      raw = filterMine(pages.items, viewer)
+      truncated = pages.truncated
     }
 
     const items = raw.map((issue, index) => normalizeIssue(issue, enterprise, index))
@@ -485,12 +557,103 @@ async function loadIssueList(orca: OrcaWorkerApi, view: IssueView): Promise<Issu
       viewerId: viewer.id,
       viewerLogin: viewer.login,
       truncated,
-      filteredLocally
+      filteredLocally: true
     }
   } catch (failure) {
     const error = toPublicError(failure)
     if (view === 'open') await updateStatusBar(orca, null, error)
     return { ok: false, error }
+  }
+}
+
+async function loadIssueDetail(orca: OrcaWorkerApi, rawNumber: string): Promise<DetailResult> {
+  const number = rawNumber.trim()
+  if (!number) {
+    return {
+      ok: false,
+      error: { code: 'invalid_params', message: '工作项编号不能为空。' }
+    }
+  }
+
+  try {
+    const token = await readToken(orca)
+    if (!token) {
+      return {
+        ok: false,
+        error: {
+          code: 'no_token',
+          message: '尚未配置 Gitee 私人访问令牌。请先生成令牌并保存。'
+        }
+      }
+    }
+
+    const settings = await orca.settings.get()
+    const enterprise = settingString(settings.enterprise) || DEFAULT_ENTERPRISE
+    const body = await apiGet(
+      `/enterprises/${encodeURIComponent(enterprise)}/issues/${encodeURIComponent(number)}`,
+      token
+    )
+    if (!isRecord(body)) {
+      throw new ApiFailure('api_error', 'Gitee 未返回工作项详情。')
+    }
+    const upstream = upstreamMessage(body)
+    if (upstream && !asString(body.title)) {
+      throw new ApiFailure('api_error', `Gitee 接口返回错误：${upstream}`)
+    }
+
+    return { ok: true, detail: normalizeDetail(body, enterprise, number) }
+  } catch (failure) {
+    return { ok: false, error: toPublicError(failure) }
+  }
+}
+
+const SETTABLE_STATES: readonly IssueStateValue[] = ['open', 'progressing', 'closed']
+
+function isSettableState(value: unknown): value is IssueStateValue {
+  return typeof value === 'string' && (SETTABLE_STATES as readonly string[]).includes(value)
+}
+
+async function setIssueState(
+  orca: OrcaWorkerApi,
+  rawNumber: string,
+  state: unknown
+): Promise<SaveStateResult> {
+  const number = rawNumber.trim()
+  if (!number) {
+    return {
+      ok: false,
+      error: { code: 'invalid_params', message: '工作项编号不能为空。' }
+    }
+  }
+  if (!isSettableState(state)) {
+    return {
+      ok: false,
+      error: { code: 'invalid_params', message: '不支持的工作项状态，只能是 open、progressing 或 closed。' }
+    }
+  }
+
+  try {
+    const token = await readToken(orca)
+    if (!token) {
+      return {
+        ok: false,
+        error: {
+          code: 'no_token',
+          message: '尚未配置 Gitee 私人访问令牌。请先生成令牌并保存。'
+        }
+      }
+    }
+
+    const settings = await orca.settings.get()
+    const enterprise = settingString(settings.enterprise) || DEFAULT_ENTERPRISE
+    await apiPatchForm(
+      `/enterprises/${encodeURIComponent(enterprise)}/issues/${encodeURIComponent(number)}`,
+      token,
+      { state }
+    )
+    return { ok: true }
+  } catch (failure) {
+    return { ok: false, error: toPublicError(failure) }
   }
 }
 
@@ -572,6 +735,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       input?.view === 'mine' ? 'mine' : input?.view === 'closed' ? 'closed' : 'open'
     return loadIssueList(orca, view)
   })
+  orca.panels.handle('gitee.issueDetail', ({ number }) => loadIssueDetail(orca, number))
+  orca.panels.handle('gitee.setIssueState', ({ number, state }) =>
+    setIssueState(orca, number, state)
+  )
 
   // The worker is kept running because of the status bar item; refresh its count on start.
   void refreshStatusBar(orca).catch((failure: unknown) => {

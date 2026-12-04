@@ -1,7 +1,13 @@
 // `orca plugin test .` runs this in Node with the same runtime and checks Orca uses.
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
-import type { GiteeIssue, IssueView, IssuesResult } from './protocol'
+import type {
+  GiteeIssue,
+  IssueDetail,
+  IssueStateValue,
+  IssueView,
+  IssuesResult
+} from './protocol'
 
 const ALICE = { id: '17474504', login: 'alice', name: 'Alice' }
 const BOB = { id: '900001', login: 'bob', name: 'Bob' }
@@ -9,54 +15,60 @@ const BOB = { id: '900001', login: 'bob', name: 'Bob' }
 const OPEN_ISSUES: GiteeIssue[] = [
   {
     id: 'I1',
+    number: 'I1',
     title: '未指派的工作项',
     state: 'open',
     priority: 'P0',
     updatedAt: '2026-12-03T08:00:00.000Z',
     url: 'https://e.gitee.com/whxunw/issues/table?issue=I1',
-    assignee: null
+    assignee: null,
+    programName: '内容平台',
+    planStartedAt: '2026-12-22',
+    deadline: '2026-12-22'
   },
   {
     id: 'I2',
+    number: 'I2',
     title: '我的工作项',
-    state: 'open',
+    state: 'progressing',
     priority: 'P2',
     updatedAt: '2026-12-02T08:00:00.000Z',
     url: 'https://e.gitee.com/whxunw/issues/table?issue=I2',
-    assignee: ALICE
+    assignee: ALICE,
+    programName: null,
+    planStartedAt: null,
+    deadline: null
   },
   {
     id: 'I3',
+    number: 'I3',
     title: '其他人的工作项',
     state: 'open',
     priority: 'P3',
     updatedAt: '2026-12-01T08:00:00.000Z',
     url: 'https://e.gitee.com/whxunw/issues/table?issue=I3',
-    assignee: BOB
+    assignee: BOB,
+    programName: '基础设施',
+    planStartedAt: null,
+    deadline: '2026-12-30'
   }
 ]
 
-const MINE_ISSUES: GiteeIssue[] = [
-  {
-    id: 'I2',
-    title: '我的工作项',
-    state: 'open',
-    priority: 'P2',
-    updatedAt: '2026-12-02T08:00:00.000Z',
-    url: 'https://e.gitee.com/whxunw/issues/table?issue=I2',
-    assignee: ALICE
-  }
-]
+const MINE_ISSUES: GiteeIssue[] = [OPEN_ISSUES[1]]
 
 const CLOSED_ISSUES: GiteeIssue[] = [
   {
     id: 'I4',
+    number: 'I4',
     title: '已完成的工作项',
     state: 'closed',
     priority: 'P3',
     updatedAt: '2026-11-30T08:00:00.000Z',
     url: 'https://e.gitee.com/whxunw/issues/table?issue=I4',
-    assignee: ALICE
+    assignee: ALICE,
+    programName: '工作台',
+    planStartedAt: '2026-11-20',
+    deadline: '2026-11-28'
   }
 ]
 
@@ -79,12 +91,38 @@ function listFor(view: IssueView, overrides: Partial<IssuesResult> = {}): Issues
     viewerId: ALICE.id,
     viewerLogin: ALICE.login,
     truncated: false,
-    filteredLocally: view === 'open',
+    filteredLocally: true,
     ...overrides
   } as IssuesResult
 }
 
-test('guides an unconfigured user, saves a token, then shows assignees', async () => {
+function stateLabel(state: IssueStateValue): string {
+  if (state === 'progressing') return '进行中'
+  if (state === 'closed') return '已完成'
+  return '待处理'
+}
+
+function detailFor(
+  number: string,
+  state: IssueStateValue = 'open',
+  overrides: Partial<IssueDetail> = {}
+): IssueDetail {
+  return {
+    number,
+    title: '未指派的工作项',
+    state,
+    stateLabel: stateLabel(state),
+    programName: '内容平台',
+    assignee: null,
+    planStartedAt: '2026-12-22',
+    deadline: '2026-12-22',
+    body: '第一行\n第二行\n\n第四行',
+    url: `https://e.gitee.com/whxunw/issues/table?issue=${number}`,
+    ...overrides
+  }
+}
+
+test('guides an unconfigured user, saves a token, then shows assignee, project and plan', async () => {
   const host = mockHost({
     requests: {
       'gitee.status': {
@@ -116,16 +154,24 @@ test('guides an unconfigured user, saves a token, then shows assignees', async (
   assert.ok(view.find({ text: '未指派' }))
   assert.ok(view.find({ text: '我' }))
   assert.ok(view.find({ text: 'Bob' }))
+  assert.ok(view.find({ text: '待处理' }))
+  assert.ok(view.find({ text: '进行中' }))
+  assert.ok(view.find({ text: /项目 内容平台/ }))
+  assert.ok(view.find({ text: /项目 未关联项目/ }))
+  assert.ok(view.find({ text: /计划 12-22/ }))
+  assert.ok(view.find({ text: /计划 未设计划/ }))
+  assert.ok(view.find({ text: /计划 12-30/ }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
 
-test('opens a work item in the browser only when pressed', async () => {
+test('opens a detail view from the row and opens the browser only on press', async () => {
   const host = mockHost({
     requests: {
       'gitee.status': configuredStatus(),
-      'gitee.issues': ({ view }) => listFor(view)
+      'gitee.issues': ({ view }) => listFor(view),
+      'gitee.issueDetail': ({ number }) => ({ ok: true, detail: detailFor(number) })
     },
     results: {
       'shell.openExternal': { opened: true }
@@ -137,10 +183,127 @@ test('opens a work item in the browser only when pressed', async () => {
   assert.deepEqual(host.callsOf('shell.openExternal'), [])
 
   await view.press({ text: /未指派的工作项/ })
+  assert.ok(view.find({ text: /第一行/ }))
+  assert.ok(view.find({ text: /第四行/ }))
+  assert.ok(view.find({ text: '在浏览器打开' }))
+  assert.ok(view.find({ text: '返回列表' }))
+
+  await view.press({ text: '在浏览器打开' })
   assert.deepEqual(host.callsOf('shell.openExternal'), [
     { url: 'https://e.gitee.com/whxunw/issues/table?issue=I1' }
   ])
+
+  await view.press({ text: '返回列表' })
+  assert.ok(view.find({ text: /我的工作项/ }))
+  assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('saves a new state, refreshes the detail and reloads the list', async () => {
+  let currentState: IssueStateValue = 'open'
+  let patchedState: string | null = null
+  let listRequests = 0
+  const host = mockHost({
+    requests: {
+      'gitee.status': configuredStatus(),
+      'gitee.issues': ({ view }) => {
+        listRequests++
+        return listFor(view)
+      },
+      'gitee.issueDetail': ({ number }) => ({
+        ok: true,
+        detail: detailFor(number, currentState, { body: '' })
+      }),
+      'gitee.setIssueState': ({ state }) => {
+        patchedState = state
+        currentState = state
+        return { ok: true }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.press({ text: /未指派的工作项/ })
+  assert.ok(view.find({ text: '暂无描述' }))
+  const before = listRequests
+
+  await view.select({ label: '状态' }, 'closed')
+  await view.press({ text: '保存状态' })
+
+  assert.equal(patchedState, 'closed')
+  assert.equal(view.valueOf({ label: '状态' }), 'closed')
+  const infoItems = view.find({ type: 'KeyValue' })?.props.items as
+    | readonly { label: string; value: unknown }[]
+    | undefined
+  assert.equal(infoItems?.find((item) => item.label === '状态')?.value, '已完成')
+  assert.ok(listRequests > before)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('shows a readable error when saving a state fails', async () => {
+  const host = mockHost({
+    requests: {
+      'gitee.status': configuredStatus(),
+      'gitee.issues': ({ view }) => listFor(view),
+      'gitee.issueDetail': ({ number }) => ({ ok: true, detail: detailFor(number) }),
+      'gitee.setIssueState': {
+        ok: false,
+        error: { code: 'forbidden', message: '没有权限修改该工作项。' }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.press({ text: /未指派的工作项/ })
+  await view.press({ text: '保存状态' })
+
+  assert.equal(view.find({ type: 'Callout' })?.props.title, '状态保存失败')
+  assert.ok(view.find({ text: /没有权限修改该工作项/ }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('shows a readable error when detail loading fails', async () => {
+  const host = mockHost({
+    requests: {
+      'gitee.status': configuredStatus(),
+      'gitee.issues': ({ view }) => listFor(view),
+      'gitee.issueDetail': {
+        ok: false,
+        error: { code: 'not_found', message: '找不到该企业或工作项。' }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.press({ text: /未指派的工作项/ })
+
+  assert.equal(view.find({ type: 'Callout' })?.props.title, '找不到企业或工作项')
+  assert.ok(view.find({ text: '返回列表' }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('renders the disabled saving state from persisted panel state', async () => {
+  const host = mockHost({
+    requests: {
+      'gitee.status': configuredStatus(),
+      'gitee.issues': ({ view }) => listFor(view),
+      'gitee.issueDetail': ({ number }) => ({ ok: true, detail: detailFor(number) })
+    }
+  })
+
+  const view = await mount(panel, {
+    host,
+    persisted: { plugin: { 'gitee.detail': 'I1', 'gitee.saving': true } }
+  })
+  const savingButton = view.find({ text: '正在保存…' })
+  assert.ok(savingButton)
+  assert.equal(savingButton?.disabled, true)
+  assert.equal(view.find({ label: '状态' })?.disabled, true)
+  assert.deepEqual(view.errors, [])
   await view.unmount()
 })
 

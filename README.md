@@ -16,13 +16,17 @@ Orca 右侧活动栏插件：读取 Gitee 企业未完成工作项、分配给�
   - **未完成**：`state=open` 中未指派或责任人是自己的工作项。
   - **我的任务**：责任人自己的未完成工作项。
   - **已完成**：责任人自己的已完成工作项。
-- 每项显示标题、优先级、更新时间和责任人；责任人为自己显示「我」，未指派显示弱化的
-  「未指派」，其他人显示姓名。
-- 点击工作项在系统浏览器打开对应的 e.gitee.com 页面。
+- 每项显示标题、状态（待处理 / 进行中 / 已完成）、优先级、更新时间、责任人、关联项目和
+  计划时间；责任人为自己显示「我」，未指派显示弱化的「未指派」，其他人显示姓名；
+  未关联项目与未设计划也使用弱化样式。
+- 点击整行在面板内打开详情：编号、标题、项目、责任人、计划时间、状态和描述（纯文本保留
+  换行）；右上角「在浏览器打开」只在该按钮被点击时才调用 `shell.openExternal`。
+- 详情中可把状态改为待处理（open）、进行中（progressing）或已完成（closed）；保存成功后
+  刷新详情和列表，失败显示可读错误。
 - 加载中、接口错误、令牌失效都有可读状态；可重试或更换令牌。
 - 状态栏项显示「未完成」视图的工作项数量，刷新后通过 `statusBar.update` 更新。
 - 最多读取 5 页（每页 100 条）；第 5 页仍满时面板底部提示「仅显示前 500 条」。
-- 只读：本插件不会创建、修改或关闭工作项，也不会登录任何网站。
+- 除修改工作项状态外只读：不创建或关闭工作项，也不会登录任何网站。
 
 ## 安装与开发
 
@@ -53,7 +57,8 @@ orca plugin install . --approve <指纹>
 
 1. 登录 [gitee.com](https://gitee.com)，打开「设置 → 私人令牌」
    （<https://gitee.com/profile/personal_access_tokens>）。
-2. 新建令牌，勾选企业 / 工作项读取相关权限；至少需要访问当前用户和企业工作项。
+2. 新建令牌，勾选企业 / 工作项读取相关权限；如果需要在面板内修改状态，还需要企业工作项
+   的写权限。
 3. 复制令牌，粘贴到面板的密码输入框并保存。
 
 令牌保存在本机 Orca 的加密 secrets 文件中。若系统密钥环不可用，插件会拒绝保存，
@@ -64,21 +69,18 @@ orca plugin install . --approve <指纹>
 worker 的调用顺序：
 
 1. `GET https://gitee.com/api/v5/user`，得到当前用户数字 `id` 与 `login`。
-2. `GET https://gitee.com/api/v5/enterprises/{enterprise}/issues`，参数为
-   `state=open|closed`、`per_page=100`、`page=1..5`，以及按视图决定是否带
-   `assignee={当前用户 id}`。企业接口不接受 `sort` / `direction`，传了会返回 400
-   `sort does not have a valid value`；接口默认排序即可。
-3. 各视图的取数方式：
-   - **未完成**：不带 `assignee`，分页拉取 `state=open`，再本地保留
-     `assignee` 为空或 `assignee.id` 等于当前用户 id 的项。
-   - **我的任务**：带 `assignee={id}` 拉取 `state=open`。
-   - **已完成**：带 `assignee={id}` 拉取 `state=closed`。
-4. `assignee` 必须传数字用户 id；传 login 会返回 200 但静默过滤为空。若企业接口以
-   HTTP 400/422 拒绝 `assignee` 参数，则去掉该参数重新请求，并在本地按
-   `assignee.id` / `assignee.login` 过滤。
-5. 每页 100 条，最多 5 页；第 5 页仍满 100 条时标记截断，面板显示
-   「仅显示前 500 条」。
-6. 归一化为 `{ id, title, state, priority, updatedAt, url, assignee }`。
+2. `GET https://gitee.com/api/v5/enterprises/{enterprise}/issues`，参数只有
+   `state=open|closed`、`per_page=100`、`page=1..5`。企业接口不接受 `sort` / `direction`，
+   传了会返回 400 `sort does not have a valid value`；接口默认排序即可。
+3. 实测该企业的 `assignee` 查询参数不可靠（传数字 id 也会返回未指派项），因此所有视图都
+   分页拉取后再本地过滤：
+   - **未完成**：`state=open`，保留 `assignee` 为空或 `assignee.id` 等于当前用户 id 的项。
+   - **我的任务**：`state=open`，只保留 `assignee.id` 等于当前用户 id 的项，不含未指派。
+   - **已完成**：`state=closed`，只保留 `assignee.id` 等于当前用户 id 的项。
+4. 每页 100 条，最多 5 页；第 5 页仍满 100 条时标记截断，面板显示「仅显示前 500 条」。
+5. 归一化为
+   `{ id, number, title, state, priority, updatedAt, url, assignee, programName, planStartedAt, deadline }`。
+   列表行的项目取 `program.name`，计划时间取 `plan_started_at` 与 `deadline`。
 
 优先级优先使用响应中的 `priority_human` / `issue_priority_detail.name`；缺失时回退到
 数字 `priority`（0–4，显示为 `P0`–`P4`）。数字到 P 级别的精确含义未由官方文档确认，
@@ -88,6 +90,15 @@ worker 的调用顺序：
 `number` 解析 ident。打开的链接始终构造为
 `https://e.gitee.com/{enterprise}/issues/table?issue={ident}`（没有 ident 时回退到
 `https://e.gitee.com/{enterprise}/issues`），不使用未登录会 401 的 gitee.com dashboard 链接。
+
+详情与改状态：
+
+- `GET /api/v5/enterprises/{enterprise}/issues/{number}` 读取详情；`body` 作为纯文本展示，
+  `program.name`、`plan_started_at`、`deadline`、`issue_state_detail.title` 用于详情字段。
+- `PATCH /api/v5/enterprises/{enterprise}/issues/{number}` 使用
+  `application/x-www-form-urlencoded`，`access_token` 和 `state` 都放在请求体；插件只接受
+  `open`、`progressing`、`closed` 三种状态，其他值直接拒绝且不发请求。
+- 保存中禁用状态下拉框和保存按钮；成功后重新读取详情并刷新当前列表。
 
 网络或鉴权失败返回结构化错误 `{ code, message }`；Gitee 的 `{"messages":[...]}` 错误体
 会拼进 `message`，方便直接看到接口说明。常见 code：

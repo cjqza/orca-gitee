@@ -1,7 +1,7 @@
 // Runs src/worker.ts's activate(orca) with the orca object Orca passes, over a mock host.
 import { assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import * as main from './worker'
-import type { IssuesResult, SaveTokenResult } from './protocol'
+import type { DetailResult, IssuesResult, SaveStateResult, SaveTokenResult } from './protocol'
 
 const ALICE = { id: 17474504, login: 'alice', name: 'Alice' }
 const BOB = { id: 900001, login: 'bob', name: 'Bob' }
@@ -13,20 +13,44 @@ function jsonResponse(body: unknown, status = 200): Response {
   })
 }
 
-type FetchHandler = (url: URL) => Response
+type CapturedRequest = {
+  url: URL
+  method: string
+  body: string | null
+  headers: Record<string, string>
+}
 
-function installFetch(handler: FetchHandler): { calls: URL[]; restore: () => void } {
+function installFetch(handler: (url: URL, init?: RequestInit) => Response): {
+  calls: URL[]
+  requests: CapturedRequest[]
+  restore: () => void
+} {
   const original = globalThis.fetch
   const calls: URL[] = []
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  const requests: CapturedRequest[] = []
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const raw =
       typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     const url = new URL(raw)
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET')
+    const headers: Record<string, string> = {}
+    if (init?.headers) {
+      new Headers(init.headers).forEach((value, key) => {
+        headers[key.toLowerCase()] = value
+      })
+    }
     calls.push(url)
-    return handler(url)
+    requests.push({
+      url,
+      method,
+      body: typeof init?.body === 'string' ? init.body : null,
+      headers
+    })
+    return handler(url, init)
   }) as typeof fetch
   return {
     calls,
+    requests,
     restore: () => {
       globalThis.fetch = original
     }
@@ -43,6 +67,9 @@ function rawIssue(overrides: Record<string, unknown>): Record<string, unknown> {
     priority_human: 'P2',
     updated_at: '2026-12-03T08:00:00Z',
     assignee: null,
+    program: null,
+    plan_started_at: null,
+    deadline: null,
     ...overrides
   }
 }
@@ -51,6 +78,7 @@ function makeIssues(count: number, start: number): Record<string, unknown>[] {
   return Array.from({ length: count }, (_, index) =>
     rawIssue({
       id: start + index,
+      number: `I${start + index}`,
       title: `工作项 ${start + index}`,
       assignee: null,
       html_url: `https://gitee.com/whxunw/dashboard?issue_id=I${start + index}`
@@ -75,7 +103,6 @@ test('public open view keeps unassigned and my items and normalizes them', async
       assert.equal(url.searchParams.get('assignee'), null)
       assert.equal(url.searchParams.get('per_page'), '100')
       assert.equal(url.searchParams.get('page'), '1')
-      // Gitee rejects these with HTTP 400, so they must not be sent.
       assert.equal(url.searchParams.get('sort'), null)
       assert.equal(url.searchParams.get('direction'), null)
       return jsonResponse([
@@ -84,6 +111,9 @@ test('public open view keeps unassigned and my items and normalizes them', async
           title: '未指派的公开工作项',
           priority_human: 'P0',
           assignee: null,
+          program: { id: 1, name: '内容平台' },
+          plan_started_at: '2026-12-22',
+          deadline: '2026-12-22',
           html_url: 'https://gitee.com/whxunw/dashboard?issue_id=IL0571'
         }),
         rawIssue({
@@ -132,12 +162,16 @@ test('public open view keeps unassigned and my items and normalizes them', async
     assert.equal(result.items.length, 2)
     assert.deepEqual(result.items[0], {
       id: '11',
+      number: 'IL0571',
       title: '未指派的公开工作项',
       state: 'open',
       priority: 'P0',
       updatedAt: '2026-12-03T08:00:00.000Z',
       url: 'https://e.gitee.com/whxunw/issues/table?issue=IL0571',
-      assignee: null
+      assignee: null,
+      programName: '内容平台',
+      planStartedAt: '2026-12-22',
+      deadline: '2026-12-22'
     })
     assert.deepEqual(result.items[1].assignee, {
       id: '17474504',
@@ -145,7 +179,10 @@ test('public open view keeps unassigned and my items and normalizes them', async
       name: 'Alice'
     })
     assert.equal(result.items[1].priority, 'P3')
+    assert.equal(result.items[1].number, 'IL0572')
     assert.equal(result.items[1].url, 'https://e.gitee.com/whxunw/issues/table?issue=IL0572')
+    assert.equal(result.items[1].programName, null)
+    assert.equal(result.items[1].planStartedAt, null)
     assert.equal(lastStatusBar(host).text, 'Gitee 2')
     assert.deepEqual(worker.refusals, [])
   } finally {
@@ -154,18 +191,19 @@ test('public open view keeps unassigned and my items and normalizes them', async
   }
 })
 
-test('mine view asks for open items assigned to my numeric id', async () => {
+test('mine view filters locally and never includes unassigned items', async () => {
   const fetchMock = installFetch((url) => {
     if (url.pathname === '/api/v5/user') {
       return jsonResponse({ id: 17474504, login: 'alice', name: 'Alice' })
     }
     if (url.pathname === '/api/v5/enterprises/whxunw/issues') {
       assert.equal(url.searchParams.get('state'), 'open')
-      assert.equal(url.searchParams.get('assignee'), '17474504')
-      assert.equal(url.searchParams.get('page'), '1')
+      // The broken server-side assignee filter is no longer used at all.
+      assert.equal(url.searchParams.get('assignee'), null)
       return jsonResponse([
-        rawIssue({ id: 21, title: '我的任务一', assignee: ALICE }),
-        rawIssue({ id: 22, title: '我的任务二', assignee: ALICE })
+        rawIssue({ id: 20, number: 'I20', title: '未指派任务', assignee: null }),
+        rawIssue({ id: 21, number: 'I21', title: '我的任务一', assignee: ALICE }),
+        rawIssue({ id: 22, number: 'I22', title: '别人的任务', assignee: BOB })
       ])
     }
     throw new Error(`unexpected URL: ${url.toString()}`)
@@ -184,11 +222,11 @@ test('mine view asks for open items assigned to my numeric id', async () => {
     })) as IssuesResult
     assert.equal(result.ok, true)
     if (!result.ok) return
-    assert.equal(result.filteredLocally, false)
+    assert.equal(result.filteredLocally, true)
     assert.equal(result.viewerId, '17474504')
     assert.deepEqual(
       result.items.map((item) => item.title),
-      ['我的任务一', '我的任务二']
+      ['我的任务一']
     )
     assert.deepEqual(result.items[0].assignee, {
       id: '17474504',
@@ -201,16 +239,18 @@ test('mine view asks for open items assigned to my numeric id', async () => {
   }
 })
 
-test('closed view asks for closed items assigned to my numeric id', async () => {
+test('closed view filters locally to my closed items', async () => {
   const fetchMock = installFetch((url) => {
     if (url.pathname === '/api/v5/user') {
       return jsonResponse({ id: 17474504, login: 'alice', name: 'Alice' })
     }
     if (url.pathname === '/api/v5/enterprises/whxunw/issues') {
       assert.equal(url.searchParams.get('state'), 'closed')
-      assert.equal(url.searchParams.get('assignee'), '17474504')
+      assert.equal(url.searchParams.get('assignee'), null)
       return jsonResponse([
-        rawIssue({ id: 31, state: 'closed', title: '已完成任务', assignee: ALICE })
+        rawIssue({ id: 30, number: 'I30', state: 'closed', title: '未指派已完成', assignee: null }),
+        rawIssue({ id: 31, number: 'I31', state: 'closed', title: '我的已完成', assignee: ALICE }),
+        rawIssue({ id: 32, number: 'I32', state: 'closed', title: '别人的已完成', assignee: BOB })
       ])
     }
     throw new Error(`unexpected URL: ${url.toString()}`)
@@ -229,10 +269,10 @@ test('closed view asks for closed items assigned to my numeric id', async () => 
     })) as IssuesResult
     assert.equal(result.ok, true)
     if (!result.ok) return
-    assert.equal(result.filteredLocally, false)
+    assert.equal(result.filteredLocally, true)
     assert.deepEqual(
       result.items.map((item) => item.title),
-      ['已完成任务']
+      ['我的已完成']
     )
     assert.equal(result.items[0].state, 'closed')
   } finally {
@@ -318,23 +358,24 @@ test('public open view stops at five full pages and marks truncation', async () 
   }
 })
 
-test('mine view falls back to local filtering when assignee is refused', async () => {
-  let enterpriseCalls = 0
-  const assigneeParams: (string | null)[] = []
+test('parses work item detail, program and plan fields', async () => {
   const fetchMock = installFetch((url) => {
     if (url.pathname === '/api/v5/user') {
       return jsonResponse({ id: 17474504, login: 'alice', name: 'Alice' })
     }
-    if (url.pathname === '/api/v5/enterprises/whxunw/issues') {
-      enterpriseCalls++
-      assigneeParams.push(url.searchParams.get('assignee'))
-      if (url.searchParams.get('assignee')) {
-        return jsonResponse({ messages: ['assignee is not supported'] }, 422)
-      }
-      return jsonResponse([
-        rawIssue({ id: 41, title: '指派给 Alice', assignee: ALICE }),
-        rawIssue({ id: 42, title: '指派给 Bob', assignee: BOB })
-      ])
+    if (url.pathname === '/api/v5/enterprises/whxunw/issues/IL0571') {
+      return jsonResponse({
+        id: 51,
+        number: 'IL0571',
+        state: 'progressing',
+        issue_state_detail: { title: '进行中' },
+        title: '详情标题',
+        body: '第一行\n第二行\n\n第四行',
+        program: { id: 7, name: '内容平台' },
+        assignee: ALICE,
+        plan_started_at: '2026-12-22T00:00:00+08:00',
+        deadline: '2026-12-24T00:00:00+08:00'
+      })
     }
     throw new Error(`unexpected URL: ${url.toString()}`)
   })
@@ -346,20 +387,88 @@ test('mine view falls back to local filtering when assignee is refused', async (
       token: 'test-token'
     })) as SaveTokenResult
     assert.equal(saved.ok, true)
-    enterpriseCalls = 0
 
-    const result = (await worker.request('gitee.issues', {
-      view: 'mine'
-    })) as IssuesResult
+    const result = (await worker.request('gitee.issueDetail', {
+      number: 'IL0571'
+    })) as DetailResult
     assert.equal(result.ok, true)
     if (!result.ok) return
-    assert.equal(enterpriseCalls, 2)
-    assert.deepEqual(assigneeParams, ['17474504', null])
-    assert.equal(result.filteredLocally, true)
-    assert.deepEqual(
-      result.items.map((item) => item.title),
-      ['指派给 Alice']
-    )
+    assert.deepEqual(result.detail, {
+      number: 'IL0571',
+      title: '详情标题',
+      state: 'progressing',
+      stateLabel: '进行中',
+      programName: '内容平台',
+      assignee: { id: '17474504', login: 'alice', name: 'Alice' },
+      planStartedAt: '2026-12-22T00:00:00+08:00',
+      deadline: '2026-12-24T00:00:00+08:00',
+      body: '第一行\n第二行\n\n第四行',
+      url: 'https://e.gitee.com/whxunw/issues/table?issue=IL0571'
+    })
+  } finally {
+    await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
+test('updates a state with a form-encoded PATCH and token in the body', async () => {
+  const fetchMock = installFetch((url, init) => {
+    if (url.pathname === '/api/v5/user') {
+      return jsonResponse({ id: 17474504, login: 'alice', name: 'Alice' })
+    }
+    if (
+      url.pathname === '/api/v5/enterprises/whxunw/issues/IL0571' &&
+      init?.method === 'PATCH'
+    ) {
+      return jsonResponse({})
+    }
+    throw new Error(`unexpected URL: ${url.toString()}`)
+  })
+
+  const host = mockHost({ settings: { enterprise: 'whxunw' } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = (await worker.request('gitee.saveToken', {
+      token: 'test-token'
+    })) as SaveTokenResult
+    assert.equal(saved.ok, true)
+
+    const result = (await worker.request('gitee.setIssueState', {
+      number: 'IL0571',
+      state: 'progressing'
+    })) as SaveStateResult
+    assert.equal(result.ok, true)
+
+    const patch = fetchMock.requests.find((request) => request.method === 'PATCH')
+    assert.ok(patch)
+    if (!patch) return
+    assert.equal(patch.url.searchParams.get('access_token'), null)
+    assert.match(patch.headers['content-type'] ?? '', /application\/x-www-form-urlencoded/)
+    const form = new URLSearchParams(patch.body ?? '')
+    assert.equal(form.get('access_token'), 'test-token')
+    assert.equal(form.get('state'), 'progressing')
+  } finally {
+    await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
+test('rejects an unsupported state without fetching', async () => {
+  const fetchMock = installFetch(() => {
+    throw new Error('invalid state must not reach the network')
+  })
+
+  const host = mockHost({ settings: { enterprise: 'whxunw' } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const result = (await worker.request('gitee.setIssueState', {
+      number: 'IL0571',
+      state: 'progress' as never
+    })) as SaveStateResult
+    assert.equal(result.ok, false)
+    if (result.ok) return
+    assert.equal(result.error.code, 'invalid_params')
+    assert.equal(fetchMock.calls.length, 0)
   } finally {
     await worker.deactivate()
     fetchMock.restore()
