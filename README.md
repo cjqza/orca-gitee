@@ -8,63 +8,157 @@ Orca 右侧活动栏插件：读取 Gitee 企业未完成工作项、分配给�
 - 面板通过 `plugin.request` 调 worker；令牌只存入 Orca 的加密 secrets（`secrets:own`），
   不写入普通设置。
 
-## 功能
+## 给同事安装
 
-- 未配置令牌时显示引导：在 gitee.com → 设置 → 私人令牌生成令牌，勾选
-  **enterprises（企业）** 等读取用户、工作项所需的权限。
-- 已配置时显示三个视图：
-  - **未完成**：`state=open` 中未指派或责任人是自己的工作项。
-  - **我的任务**：责任人自己的未完成工作项。
-  - **已完成**：责任人自己的已完成工作项。
-- 每项显示标题、状态（待处理 / 进行中 / 已完成）、优先级、更新时间、责任人、关联项目和
-  计划时间；责任人为自己显示「我」，未指派显示弱化的「未指派」，其他人显示姓名；
-  未关联项目与未设计划也使用弱化样式。
-- 点击整行在面板内打开详情：编号、标题、项目、责任人、计划时间、状态和描述（纯文本保留
-  换行）；右上角「在浏览器打开」只在该按钮被点击时才调用 `shell.openExternal`。
-- 详情中可把状态改为待处理（open）、进行中（progressing）或已完成（closed）；保存成功后
-  刷新详情和列表，失败显示可读错误。
-- 加载中、接口错误、令牌失效都有可读状态；可重试或更换令牌。
-- 状态栏项显示「未完成」视图的工作项数量，刷新后通过 `statusBar.update` 更新。
-- 最多读取 5 页（每页 100 条）；第 5 页仍满时面板底部提示「仅显示前 500 条」。
-- 除修改工作项状态外只读：不创建或关闭工作项，也不会登录任何网站。
+这一节面向只使用插件、不参与插件开发的同事。
 
-## 安装与开发
+### 前置条件
 
-开发（文件夹插件）：
+- Orca 版本 >= 1.4.248（对应 `orca-plugin.json` 的 `engines.orca`）。
+- Orca 的 Settings → Plugins 中插件系统已开启。
+- 有企业 Gitee 账号，能访问 `https://e.gitee.com/whxunw`。其他企业把下文的
+  「企业标识」改成自己的企业路径。
+- 电脑能通过 HTTPS 访问 `gitee.com`；插件 worker 会直接请求 Gitee OpenAPI。
+
+### 安装方式
+
+本仓库目前没有配置 Git 远程，也没有版本标签，所以现在只能从本地文件夹安装。
+以后有了可访问的远程仓库，再用下面的 Git 方式。
+
+#### 从本地文件夹安装
+
+1. 向维护者要完整的 `orca-gitee` 文件夹（包含 `orca-plugin.json` 和 `src/`），
+   放到本机任意位置，不要只复制 `src`。
+2. 打开终端，执行：
+
+   ```sh
+   orca plugin install <插件目录路径>
+   ```
+
+   Windows 示例：
+
+   ```sh
+   orca plugin install C:\tools\orca-gitee
+   ```
+
+3. 第一次会以 `approval_required` 退出，并打印插件需要的权限和 `fingerprint`。
+   本插件使用 `trusted-worker`，需要以 Node worker 访问 Gitee API，并申请：
+
+   - `secrets:own`：读写本插件自己的加密令牌；
+   - `settings:own`：读写本插件自己的设置。
+
+   它不会读取其他插件的 secrets 或 settings。
+4. 核对来源和权限后，带上同一个 fingerprint 重跑：
+
+   ```sh
+   orca plugin install C:\tools\orca-gitee --approve <fingerprint>
+   ```
+
+5. 安装成功后，在 Orca 右侧活动栏点击「Gitee 工作台」。
+
+#### 从 Git 仓库安装
+
+当前仓库没有配置远程（`git remote -v` 为空），也没有 `v0.1.0` 标签，所以暂时不能从
+Git 安装。仓库发布到可访问的 Git 地址并打上版本 tag 后，可以执行：
+
+```sh
+orca plugin install <仓库地址>@v0.1.0
+```
+
+版本 tag 不存在时按 README 当前提交安装：Orca 会安装默认分支的最新提交，并固定到该
+commit；此时请确认该提交与 README 描述一致。首次安装同样需要
+`--approve <fingerprint>`。
+
+### 获取并配置 Gitee 私人令牌
+
+1. 登录 [gitee.com](https://gitee.com)，点右上角头像 → 设置 → 私人令牌，或直接打开
+   <https://gitee.com/profile/personal_access_tokens>。
+2. 点「生成新令牌」，勾选企业 / 工作项相关权限。只查看工作项需要读权限；如果要在面板里
+   修改状态，还需要企业工作项的写权限。
+3. 回到 Orca，打开右侧「Gitee 工作台」。第一次打开是引导页，把令牌粘贴到
+   「私人访问令牌」，点「保存并连接」。
+4. 企业标识默认 `whxunw`。如果所在企业不是这个，到
+   Orca 设置 → 插件 → Gitee 工作台 → 企业标识，改成自己的企业路径标识。
+5. 令牌只保存在本机 Orca 的加密 secrets 中（优先使用系统密钥环）。每个同事使用自己的
+   令牌，不要共享，也不要把令牌提交到仓库或发到聊天里。
+
+### 使用说明
+
+- 三个视图：
+  - **未完成**：责任人是自己或未指派的工作项；
+  - **我的任务**：责任人只有自己的未完成工作项；
+  - **已完成**：责任人是自己的已完成工作项。
+- 每个列表项显示标题、状态、优先级、更新时间、责任人、关联项目和计划时间；责任人为
+  自己显示「我」，未指派显示弱化的「未指派」，其他人显示姓名。
+- 点击整行进入详情，可以查看编号、标题、项目、责任人、计划时间和描述（纯文本保留换行）。
+- 详情内可把状态改为 待处理（open）、进行中（progressing）、已完成（closed）。保存中
+  下拉框和按钮会禁用，失败会显示可读错误。
+- 详情右上角「在浏览器打开」会跳到 e.gitee.com 对应工作项。只有点击按钮才会打开浏览器。
+- 状态栏「Gitee N」显示未完成视图的数量，刷新后更新。
+
+### 更新与卸载
+
+更新所有插件：
+
+```sh
+orca plugin update --all
+```
+
+更新会从版本 tag 或默认分支拉取新提交。如果新版本新增了权限（新的 capabilities、
+execution 级别、命令、快捷键或面板），Orca 会拒绝更新并给出新的 `--approve` 命令，
+确认后执行：
+
+```sh
+orca plugin update <plugin-key> --approve <fingerprint>
+```
+
+卸载：
+
+```sh
+orca plugin uninstall local.gitee-workbench
+```
+
+注意：用 `orca plugin dev load` 加载的开发目录不能用 uninstall 删除，应使用
+`orca plugin dev unload <目录>`。卸载只删除本机插件文件、审批记录和主题选择，不影响
+Gitee 上的工作项。
+
+### 已知限制
+
+- Orca 插件不能扩展左侧「任务」面板，只能使用右侧边栏面板；manifest 的
+  `contributes.taskSources` 是保留字段，必须为空。
+- 最多显示前 500 条（5 页 × 100）；第 5 页仍满时面板底部提示「仅显示前 500 条」。
+- 公开 API 不支持新建企业工作项（`POST` 返回 405），新建仍需在 Gitee 网页里操作。
+- Orca 大版本更新后如果插件接口有变化，可能需要更新插件版本；升级 Orca 后请先确认
+  插件仍能正常加载。
+
+## 开发
+
+### 本地开发
 
 ```sh
 orca plugin validate .
 orca plugin check .
 orca plugin test .
 orca plugin dev load .          # 首次会要求批准，按输出提示带 --approve <指纹> 重跑
+orca plugin dev reload .
 ```
 
-安装：
+`orca plugin dev load` 加载的是当前文件夹；改完代码后执行 `dev reload` 重新加载，也可以
+用 `orca plugin dev watch .` 持续监听。开发加载和正常安装是两套记录。
+
+### 验证
 
 ```sh
-orca plugin install .
-# 首次同样会输出 approval_required 和指纹；确认访问范围后：
-orca plugin install . --approve <指纹>
+orca plugin validate . --json
+orca plugin check . --json
+orca plugin test .
+orca plugin shot <plugin-key> --panel gitee-workbench
 ```
 
-安装或开发加载后，在 Orca 右侧活动栏打开「Gitee 工作台」。在
-「Orca 设置 → 插件 → Gitee 工作台」中可以修改：
+`orca plugin check` 的场景在 `src/panel.check.ts`，使用离线 mock 的 Gitee 响应，
+不会访问真实接口。截图输出在 `.orca/shots/`（已被 `.gitignore` 忽略）。
 
-- **企业标识**：默认 `whxunw`，即 `e.gitee.com/whxunw/...` 和
-  `/api/v5/enterprises/whxunw/...` 中的企业路径。
-
-## 获取私人访问令牌
-
-1. 登录 [gitee.com](https://gitee.com)，打开「设置 → 私人令牌」
-   （<https://gitee.com/profile/personal_access_tokens>）。
-2. 新建令牌，勾选企业 / 工作项读取相关权限；如果需要在面板内修改状态，还需要企业工作项
-   的写权限。
-3. 复制令牌，粘贴到面板的密码输入框并保存。
-
-令牌保存在本机 Orca 的加密 secrets 文件中。若系统密钥环不可用，插件会拒绝保存，
-而不是把令牌明文写入设置。插件不内置令牌、不读取浏览器 Cookie、不登录网站。
-
-## 数据来源与归一化
+### 数据来源与归一化
 
 worker 的调用顺序：
 
@@ -106,25 +200,10 @@ worker 的调用顺序：
 - `no_token`、`invalid_token`、`forbidden`、`not_found`
 - `rate_limited`、`network_error`、`secrets_unavailable`、`api_error`
 
-## 验证
+### 其他技术限制
 
-```sh
-orca plugin validate . --json
-orca plugin check . --json
-orca plugin test .
-orca plugin shot <plugin-key> --panel gitee-workbench
-```
-
-`orca plugin check` 的场景在 `src/panel.check.ts`，使用离线 mock 的 Gitee 响应，
-不会访问真实接口。截图输出在 `.orca/shots/`（已被 `.gitignore` 忽略）。
-
-## 已知限制
-
-- **不能进入 Orca 的「任务」面板**：manifest 的 `contributes.taskSources` 是保留字段，
-  必须为空；本插件只能提供自己的侧边栏面板和状态栏项。
 - 面板不能直接访问网络，也不能 iframe 嵌入 e.gitee.com；所有联网都由 worker 完成。
-- 只读取前 5 页（每页 100 条，共 500 条）；更多工作项需要在 Gitee 中查看。
-- v5 企业工作项接口是只读的（列表 / 详情 / 更新）；本插件只做列表读取。
+- 除修改工作项状态外只读：不创建或删除工作项，也不会登录任何网站。
 - 不同企业部署可能对 `assignee` 参数、权限范围和工作项 URL 的处理不同；遇到 403/404
   时请检查企业标识、令牌权限和当前用户是否属于该企业。
 - 工作项详情 URL 的 e.gitee.com 路径并非官方公开文档的一部分；插件始终用解析出的
