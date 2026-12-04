@@ -51,6 +51,15 @@ function asId(value: unknown): string {
 
 function upstreamMessage(body: unknown): string {
   if (!isRecord(body)) return ''
+  const messages = body.messages
+  if (Array.isArray(messages)) {
+    const text = messages
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .join('；')
+    if (text) return text
+  }
   return asString(body.message) || asString(body.error)
 }
 
@@ -152,7 +161,9 @@ async function apiGet(
   return body
 }
 
-async function getCurrentUser(token: string): Promise<{ login: string; name: string }> {
+async function getCurrentUser(
+  token: string
+): Promise<{ id: string; login: string; name: string }> {
   const body = await apiGet('/user', token)
   if (!isRecord(body)) {
     throw new ApiFailure('api_error', 'Gitee 未返回当前用户信息。')
@@ -161,7 +172,11 @@ async function getCurrentUser(token: string): Promise<{ login: string; name: str
   if (!login) {
     throw new ApiFailure('api_error', 'Gitee 返回的用户信息中没有 login 字段。')
   }
-  return { login, name: asString(body.name) || login }
+  const id = asId(body.id)
+  if (!id) {
+    throw new ApiFailure('api_error', 'Gitee 返回的用户信息中没有 id 字段，无法按用户查询工作项。')
+  }
+  return { id, login, name: asString(body.name) || login }
 }
 
 async function fetchEnterpriseIssues(
@@ -170,11 +185,11 @@ async function fetchEnterpriseIssues(
   state: IssueState,
   assignee?: string
 ): Promise<RawIssue[]> {
+  // Gitee rejects `sort` and `direction` here with HTTP 400
+  // ("sort does not have a valid value"), so only send the parameters it accepts.
   const query: Record<string, string> = {
     state,
-    per_page: String(PAGE_SIZE),
-    sort: 'updated_at',
-    direction: 'desc'
+    per_page: String(PAGE_SIZE)
   }
   if (assignee) query.assignee = assignee
 
@@ -184,9 +199,8 @@ async function fetchEnterpriseIssues(
   if (isRecord(body)) {
     const listed = body.issues ?? body.items
     if (Array.isArray(listed)) return listed.filter(isRecord)
-    if (typeof body.message === 'string' && body.message.trim()) {
-      throw new ApiFailure('api_error', `Gitee 接口返回错误：${body.message.trim()}`)
-    }
+    const message = upstreamMessage(body)
+    if (message) throw new ApiFailure('api_error', `Gitee 接口返回错误：${message}`)
   }
   return []
 }
@@ -228,31 +242,45 @@ function priorityText(issue: RawIssue): string {
   return asString(raw) || '—'
 }
 
-/**
- * The browser URL for one work item. The v5 API often returns a gitee.com dashboard link; the
- * task asks for e.gitee.com, so prefer an e.gitee.com link when one exists, otherwise build the
- * enterprise issue table from the item ident. Without an ident, fall back to the enterprise list.
- */
-function issueUrl(issue: RawIssue, enterprise: string): string {
-  const candidates = [issue.html_url, issue.issue_url]
-  for (const candidate of candidates) {
-    const value = asString(candidate)
-    if (!value) continue
-    try {
-      const parsed = new URL(value)
-      if (parsed.protocol === 'https:' && parsed.hostname === 'e.gitee.com') {
-        return parsed.toString()
-      }
-    } catch {
-      // Not an absolute URL; try the next candidate or build one.
-    }
+/** The ident in a dashboard `issue_id` query, a table `issue` query, or the URL's last segment. */
+function identFromUrl(value: string): string {
+  const text = asString(value)
+  if (!text) return ''
+  try {
+    const parsed = new URL(text)
+    const queryIdent =
+      asString(parsed.searchParams.get('issue_id')) || asString(parsed.searchParams.get('issue'))
+    if (queryIdent) return queryIdent
+    const segments = parsed.pathname.split('/').filter(Boolean)
+    const last = segments[segments.length - 1]
+    return last ? decodeURIComponent(last) : ''
+  } catch {
+    return ''
   }
+}
 
-  const ident =
+/**
+ * Enterprise work items have no `ident` field in v5. It is carried in the `issue_id` of
+ * `html_url` (a gitee.com dashboard URL) or at the end of `url`.
+ */
+function issueIdent(issue: RawIssue): string {
+  return (
     asId(issue.ident) ||
     asId(issue.issue_ident) ||
+    identFromUrl(asString(issue.html_url)) ||
+    identFromUrl(asString(issue.url)) ||
     asId(issue.number) ||
     asId(issue.issue_number)
+  )
+}
+
+/**
+ * The browser URL for one work item. The API's `html_url` points at gitee.com and returns 401
+ * when logged out, so always open the e.gitee.com issue table built from the ident. Without an
+ * ident, fall back to the enterprise issue list.
+ */
+function issueUrl(issue: RawIssue, enterprise: string): string {
+  const ident = issueIdent(issue)
   const base = `https://e.gitee.com/${encodeURIComponent(enterprise)}`
   return ident
     ? `${base}/issues/table?issue=${encodeURIComponent(ident)}`
@@ -260,7 +288,7 @@ function issueUrl(issue: RawIssue, enterprise: string): string {
 }
 
 function normalizeIssue(issue: RawIssue, enterprise: string, index: number): GiteeIssue {
-  const id = asId(issue.id) || asId(issue.ident) || asId(issue.number) || `issue-${index}`
+  const id = asId(issue.id) || issueIdent(issue) || `issue-${index}`
   const title = asString(issue.title) || '（无标题）'
   const state = asString(issue.state) || asString(issue.issue_state)
   const updatedRaw = asString(issue.updated_at) || asString(issue.updatedAt)
@@ -364,23 +392,34 @@ async function loadIssueList(orca: OrcaWorkerApi, state: IssueState): Promise<Is
     const enterprise = settingString(settings.enterprise) || DEFAULT_ENTERPRISE
     const configuredUser = settingString(settings.username)
     const user = await getCurrentUser(token)
-    const assignee = configuredUser || user.login
+    const filterLogin = configuredUser || user.login
+    const queryOwnUser = filterLogin.toLowerCase() === user.login.toLowerCase()
 
     let raw: RawIssue[]
     let filteredLocally = false
-    try {
-      raw = await fetchEnterpriseIssues(token, enterprise, state, assignee)
-    } catch (failure) {
-      const parameterRefused =
-        failure instanceof ApiFailure &&
-        (failure.httpStatus === 400 || failure.httpStatus === 422)
-      if (!parameterRefused) throw failure
+    if (queryOwnUser) {
+      try {
+        // Gitee's assignee parameter takes the numeric user id from GET /user; a login is
+        // accepted with HTTP 200 but silently filters everything out.
+        raw = await fetchEnterpriseIssues(token, enterprise, state, user.id)
+      } catch (failure) {
+        const parameterRefused =
+          failure instanceof ApiFailure &&
+          (failure.httpStatus === 400 || failure.httpStatus === 422)
+        if (!parameterRefused) throw failure
 
-      // Some enterprise deployments reject assignee as a query parameter. Fetch the page
-      // without it, then filter locally.
+        // Some enterprise deployments reject assignee as a query parameter. Fetch the page
+        // without it, then filter locally by the login.
+        raw = await fetchEnterpriseIssues(token, enterprise, state)
+        filteredLocally = true
+        raw = filterByAssignee(raw, filterLogin)
+      }
+    } else {
+      // The numeric assignee filter only names the token's own user. For a different configured
+      // login, fetch without it and filter the page locally.
       raw = await fetchEnterpriseIssues(token, enterprise, state)
       filteredLocally = true
-      raw = filterByAssignee(raw, assignee)
+      raw = filterByAssignee(raw, filterLogin)
     }
 
     const items = raw.map((issue, index) => normalizeIssue(issue, enterprise, index))
@@ -391,7 +430,7 @@ async function loadIssueList(orca: OrcaWorkerApi, state: IssueState): Promise<Is
       items,
       fetchedAt: Date.now(),
       enterprise,
-      assignee,
+      assignee: filterLogin,
       filteredLocally
     }
   } catch (failure) {
