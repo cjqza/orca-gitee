@@ -549,6 +549,198 @@ test('pages enterprise members, normalizes them and caches the list', async () =
   }
 })
 
+test('normalizes every member shape behind the members envelope', async () => {
+  const rawMembers: Record<string, unknown>[] = [
+    { id: 1, login: 'flat', name: 'Flat', avatar_url: 'https://gitee.com/assets/flat.png' },
+    {
+      id: 20,
+      user: {
+        id: 2,
+        login: 'nested',
+        name: 'Nested',
+        avatar_url: 'https://gitee.com/assets/nested.png'
+      },
+      enterprise_role: { name: '成员' }
+    },
+    {
+      user: {
+        id: 3,
+        login: 'nested-only',
+        name: 'Nested Only',
+        avatar_url: 'https://gitee.com/assets/nested-only.png'
+      }
+    },
+    { user: 'stringy', name: 'Stringy', avatar: 'https://gitee.com/assets/stringy.png' },
+    { username: 'legacy', nickname: 'Legacy Nick', avatar: 'https://gitee.com/assets/legacy.png' },
+    {
+      user: { id: 6, login: 'nickonly' },
+      nickname: 'Nick Only',
+      avatar_url: 'https://gitee.com/assets/nickonly.png'
+    },
+    { user: { id: 7, login: 'namefallback' } },
+    { id: 99, name: 'No Login' },
+    { user: { name: 'No Login User' }, username: 'fallback-login' }
+  ]
+
+  const fetchMock = installFetch((url) => {
+    if (url.pathname === '/api/v5/enterprises/whxunw-member-shapes/members') {
+      assert.equal(url.searchParams.get('per_page'), '100')
+      assert.equal(url.searchParams.get('page'), '1')
+      return jsonResponse({ members: rawMembers })
+    }
+    throw new Error(`unexpected URL: ${url.toString()}`)
+  })
+
+  const host = mockHost({
+    settings: { enterprise: 'whxunw-member-shapes' },
+    secrets: { 'gitee.token': 'test-token' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const result = (await worker.request('gitee.members')) as MembersResult
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.deepEqual(result.members, [
+      { id: '1', login: 'flat', name: 'Flat', avatarUrl: 'https://gitee.com/assets/flat.png' },
+      {
+        // A flat id wins over the nested user id.
+        id: '20',
+        login: 'nested',
+        name: 'Nested',
+        avatarUrl: 'https://gitee.com/assets/nested.png'
+      },
+      {
+        id: '3',
+        login: 'nested-only',
+        name: 'Nested Only',
+        avatarUrl: 'https://gitee.com/assets/nested-only.png'
+      },
+      // `user` as a string is the login; the id falls back to it.
+      {
+        id: 'stringy',
+        login: 'stringy',
+        name: 'Stringy',
+        avatarUrl: 'https://gitee.com/assets/stringy.png'
+      },
+      // A legacy `username` works and `nickname` supplies the name.
+      {
+        id: 'legacy',
+        login: 'legacy',
+        name: 'Legacy Nick',
+        avatarUrl: 'https://gitee.com/assets/legacy.png'
+      },
+      {
+        id: '6',
+        login: 'nickonly',
+        name: 'Nick Only',
+        avatarUrl: 'https://gitee.com/assets/nickonly.png'
+      },
+      // No name anywhere: use the login. No avatar: null.
+      { id: '7', login: 'namefallback', name: 'namefallback', avatarUrl: null },
+      // A nested name is used when the flat entry has none.
+      {
+        id: 'fallback-login',
+        login: 'fallback-login',
+        name: 'No Login User',
+        avatarUrl: null
+      }
+    ])
+  } finally {
+    await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
+test('reads the total_count/data envelope and pages until a short page', async () => {
+  const memberPages: number[] = []
+  const fetchMock = installFetch((url) => {
+    if (url.pathname === '/api/v5/enterprises/whxunw-data-envelope/members') {
+      const page = Number(url.searchParams.get('page') ?? '1')
+      memberPages.push(page)
+      assert.equal(url.searchParams.get('per_page'), '100')
+      if (page === 1) {
+        return jsonResponse({
+          total_count: 102,
+          data: Array.from({ length: 100 }, (_, index) =>
+            rawMember(3000 + index, `data${index}`, `数据 ${index}`)
+          )
+        })
+      }
+      if (page === 2) {
+        return jsonResponse({
+          total_count: 102,
+          data: [
+            rawMember(4000, 'dave', 'Dave'),
+            { user: { id: 4001, login: 'erin' } }
+          ]
+        })
+      }
+      return jsonResponse({ total_count: 102, data: [] })
+    }
+    throw new Error(`unexpected URL: ${url.toString()}`)
+  })
+
+  const host = mockHost({
+    settings: { enterprise: 'whxunw-data-envelope' },
+    secrets: { 'gitee.token': 'test-token' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const result = (await worker.request('gitee.members')) as MembersResult
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.deepEqual(memberPages, [1, 2])
+    assert.equal(result.members.length, 102)
+    assert.equal(result.truncated, false)
+    assert.deepEqual(result.members[0], {
+      id: '3000',
+      login: 'data0',
+      name: '数据 0',
+      avatarUrl: 'https://gitee.com/assets/data0.png'
+    })
+    assert.deepEqual(result.members[101], {
+      id: '4001',
+      login: 'erin',
+      name: 'erin',
+      avatarUrl: null
+    })
+  } finally {
+    await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
+test('reads the items envelope', async () => {
+  const fetchMock = installFetch((url) => {
+    if (url.pathname === '/api/v5/enterprises/whxunw-items-envelope/members') {
+      return jsonResponse({ items: [rawMember(5000, 'frank', 'Frank')] })
+    }
+    throw new Error(`unexpected URL: ${url.toString()}`)
+  })
+
+  const host = mockHost({
+    settings: { enterprise: 'whxunw-items-envelope' },
+    secrets: { 'gitee.token': 'test-token' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const result = (await worker.request('gitee.members')) as MembersResult
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.deepEqual(result.members, [
+      {
+        id: '5000',
+        login: 'frank',
+        name: 'Frank',
+        avatarUrl: 'https://gitee.com/assets/frank.png'
+      }
+    ])
+  } finally {
+    await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
 test('assigns an issue to a member with a form PATCH that only sends assignee', async () => {
   const fetchMock = installFetch((url, init) => {
     if (
