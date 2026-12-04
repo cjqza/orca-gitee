@@ -474,14 +474,34 @@ function noTokenError(): GiteeError {
   }
 }
 
+/**
+ * Gitee's enterprise member endpoints do not agree on one shape: `GET
+ * /v5/enterprises/{enterprise}/members` puts the user in `user` (an object with `login`/`name`,
+ * or sometimes a login string), while api.gitee.com wraps it as `{ user, enterprise_role }`.
+ * Read the flat fields first, then the nested ones, and fall back to the login for a name.
+ */
 function normalizeMember(raw: RawIssue): EnterpriseMember | null {
-  const login = asString(raw.login) || asString(raw.username)
+  const nestedUser = isRecord(raw.user) ? raw.user : null
+  const userLogin = typeof raw.user === 'string' ? asString(raw.user) : ''
+  const login =
+    asString(raw.login) ||
+    (nestedUser ? asString(nestedUser.login) : '') ||
+    userLogin ||
+    asString(raw.username)
   if (!login) return null
   return {
-    id: asId(raw.id) || login,
+    id: asId(raw.id) || (nestedUser ? asId(nestedUser.id) : '') || login,
     login,
-    name: asString(raw.name) || asString(raw.nickname) || login,
-    avatarUrl: asString(raw.avatar_url) || asString(raw.avatar) || null
+    name:
+      asString(raw.name) ||
+      (nestedUser ? asString(nestedUser.name) : '') ||
+      asString(raw.nickname) ||
+      login,
+    avatarUrl:
+      asString(raw.avatar_url) ||
+      (nestedUser ? asString(nestedUser.avatar_url) : '') ||
+      asString(raw.avatar) ||
+      null
   }
 }
 
@@ -497,8 +517,11 @@ async function fetchEnterpriseMemberPage(
 
   if (Array.isArray(body)) return body.filter(isRecord)
   if (isRecord(body)) {
-    const listed = body.members ?? body.items
-    if (Array.isArray(listed)) return listed.filter(isRecord)
+    // v5 answers with an array, an `items`/`members` envelope, or `{ total_count, data: [...] }`
+    // on the sibling api.gitee.com host. Accept whichever array is present.
+    for (const listed of [body.members, body.items, body.data]) {
+      if (Array.isArray(listed)) return listed.filter(isRecord)
+    }
     const message = upstreamMessage(body)
     if (message) throw new ApiFailure('api_error', `Gitee 接口返回错误：${message}`)
   }
