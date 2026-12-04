@@ -1,7 +1,14 @@
 // Runs src/worker.ts's activate(orca) with the orca object Orca passes, over a mock host.
 import { assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import * as main from './worker'
-import type { DetailResult, IssuesResult, SaveStateResult, SaveTokenResult } from './protocol'
+import type {
+  DetailResult,
+  IssuesResult,
+  MembersResult,
+  SaveAssigneeResult,
+  SaveStateResult,
+  SaveTokenResult
+} from './protocol'
 
 const ALICE = { id: 17474504, login: 'alice', name: 'Alice' }
 const BOB = { id: 900001, login: 'bob', name: 'Bob' }
@@ -72,6 +79,10 @@ function rawIssue(overrides: Record<string, unknown>): Record<string, unknown> {
     deadline: null,
     ...overrides
   }
+}
+
+function rawMember(id: number, login: string, name: string): Record<string, unknown> {
+  return { id, login, name, avatar_url: `https://gitee.com/assets/${login}.png` }
 }
 
 function makeIssues(count: number, start: number): Record<string, unknown>[] {
@@ -469,6 +480,208 @@ test('rejects an unsupported state without fetching', async () => {
     if (result.ok) return
     assert.equal(result.error.code, 'invalid_params')
     assert.equal(fetchMock.calls.length, 0)
+  } finally {
+    await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
+test('pages enterprise members, normalizes them and caches the list', async () => {
+  const memberPages: number[] = []
+  const fetchMock = installFetch((url) => {
+    if (url.pathname === '/api/v5/enterprises/whxunw/members') {
+      const page = Number(url.searchParams.get('page') ?? '1')
+      memberPages.push(page)
+      assert.equal(url.searchParams.get('per_page'), '100')
+      if (page === 1) {
+        return jsonResponse(
+          Array.from({ length: 100 }, (_, index) =>
+            rawMember(1000 + index, `member${index}`, `成员 ${index}`)
+          )
+        )
+      }
+      if (page === 2) {
+        return jsonResponse([rawMember(2000, 'bob', 'Bob'), rawMember(2001, 'carol', '')])
+      }
+      return jsonResponse([])
+    }
+    throw new Error(`unexpected URL: ${url.toString()}`)
+  })
+
+  const host = mockHost({
+    settings: { enterprise: 'whxunw' },
+    secrets: { 'gitee.token': 'test-token' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const first = (await worker.request('gitee.members')) as MembersResult
+    assert.equal(first.ok, true)
+    if (!first.ok) return
+    assert.deepEqual(memberPages, [1, 2])
+    assert.equal(first.cached, false)
+    assert.equal(first.truncated, false)
+    assert.equal(first.members.length, 102)
+    assert.deepEqual(first.members[0], {
+      id: '1000',
+      login: 'member0',
+      name: '成员 0',
+      avatarUrl: 'https://gitee.com/assets/member0.png'
+    })
+    // A missing name falls back to the login.
+    assert.deepEqual(first.members[101], {
+      id: '2001',
+      login: 'carol',
+      name: 'carol',
+      avatarUrl: 'https://gitee.com/assets/carol.png'
+    })
+
+    const second = (await worker.request('gitee.members')) as MembersResult
+    assert.equal(second.ok, true)
+    if (!second.ok) return
+    assert.equal(second.cached, true)
+    assert.equal(second.members.length, 102)
+    // The cache answered the second request: no extra member pages were fetched.
+    assert.deepEqual(memberPages, [1, 2])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
+test('assigns an issue to a member with a form PATCH that only sends assignee', async () => {
+  const fetchMock = installFetch((url, init) => {
+    if (
+      url.pathname === '/api/v5/enterprises/whxunw/issues/IL0571' &&
+      init?.method === 'PATCH'
+    ) {
+      return jsonResponse({})
+    }
+    throw new Error(`unexpected URL: ${url.toString()}`)
+  })
+
+  const host = mockHost({
+    settings: { enterprise: 'whxunw' },
+    secrets: { 'gitee.token': 'test-token' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const result = (await worker.request('gitee.setAssignee', {
+      number: 'IL0571',
+      login: 'bob',
+      name: 'Bob',
+      id: '900001'
+    })) as SaveAssigneeResult
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.deepEqual(result.assignee, { id: '900001', login: 'bob', name: 'Bob' })
+
+    const patch = fetchMock.requests.find((request) => request.method === 'PATCH')
+    assert.ok(patch)
+    if (!patch) return
+    assert.equal(patch.url.searchParams.get('access_token'), null)
+    assert.match(patch.headers['content-type'] ?? '', /application\/x-www-form-urlencoded/)
+    const form = new URLSearchParams(patch.body ?? '')
+    assert.equal(form.get('access_token'), 'test-token')
+    assert.equal(form.get('assignee'), 'bob')
+    // The reported title-clearing bug comes from empty fields, so only assignee is sent.
+    assert.equal(form.get('title'), null)
+    assert.equal(form.get('repo'), null)
+    assert.equal(form.get('state'), null)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
+test('assigns an issue to the token user when the login is empty', async () => {
+  const fetchMock = installFetch((url, init) => {
+    if (url.pathname === '/api/v5/user') {
+      return jsonResponse({ id: 17474504, login: 'alice', name: 'Alice' })
+    }
+    if (
+      url.pathname === '/api/v5/enterprises/whxunw/issues/IL0571' &&
+      init?.method === 'PATCH'
+    ) {
+      return jsonResponse({})
+    }
+    throw new Error(`unexpected URL: ${url.toString()}`)
+  })
+
+  const host = mockHost({
+    settings: { enterprise: 'whxunw' },
+    secrets: { 'gitee.token': 'test-token' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const result = (await worker.request('gitee.setAssignee', {
+      number: 'IL0571',
+      login: ''
+    })) as SaveAssigneeResult
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.deepEqual(result.assignee, { id: '17474504', login: 'alice', name: 'Alice' })
+
+    const patch = fetchMock.requests.find((request) => request.method === 'PATCH')
+    assert.ok(patch)
+    if (!patch) return
+    const form = new URLSearchParams(patch.body ?? '')
+    assert.equal(form.get('assignee'), 'alice')
+  } finally {
+    await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
+test('reports an invalid token when assigning', async () => {
+  const fetchMock = installFetch((url, init) => {
+    if (
+      url.pathname === '/api/v5/enterprises/whxunw/issues/IL0571' &&
+      init?.method === 'PATCH'
+    ) {
+      return jsonResponse({ messages: ['令牌已失效，请重新授权'] }, 401)
+    }
+    throw new Error(`unexpected URL: ${url.toString()}`)
+  })
+
+  const host = mockHost({
+    settings: { enterprise: 'whxunw' },
+    secrets: { 'gitee.token': 'bad-token' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const result = (await worker.request('gitee.setAssignee', {
+      number: 'IL0571',
+      login: 'bob'
+    })) as SaveAssigneeResult
+    assert.equal(result.ok, false)
+    if (result.ok) return
+    assert.equal(result.error.code, 'invalid_token')
+    assert.match(result.error.message, /令牌已失效，请重新授权/)
+  } finally {
+    await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
+test('reports a network failure while loading members', async () => {
+  const fetchMock = installFetch(() => {
+    throw new TypeError('fetch failed')
+  })
+
+  // A separate enterprise avoids the module-level member cache warmed by earlier tests.
+  const host = mockHost({
+    settings: { enterprise: 'whxunw-network-test' },
+    secrets: { 'gitee.token': 'test-token' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const result = (await worker.request('gitee.members')) as MembersResult
+    assert.equal(result.ok, false)
+    if (result.ok) return
+    assert.equal(result.error.code, 'network_error')
+    assert.match(result.error.message, /无法连接 gitee\.com/)
   } finally {
     await worker.deactivate()
     fetchMock.restore()

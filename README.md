@@ -1,7 +1,7 @@
 # Gitee 工作台
 
 Orca 右侧活动栏插件：读取 Gitee 企业未完成工作项、分配给你的任务和已完成工作项，
-并提供一个状态栏计数。
+在详情里修改状态或指派负责人，并提供一个状态栏计数。
 
 - 侧边栏面板（`src/panel.tsx`，Orca components TSX）。
 - 插件自己的 Node worker（`src/worker.ts`，`trusted-worker`），调用 Gitee OpenAPI v5。
@@ -22,7 +22,7 @@ Orca 右侧活动栏插件：读取 Gitee 企业未完成工作项、分配给�
 
 ### 安装方式
 
-仓库已发布到 GitHub，可以按下面的任一方式安装。当前没有 `v0.1.0` 版本标签。
+仓库已发布到 GitHub，可以按下面的任一方式安装。当前版本号为 `0.2.0`，但还没有版本标签。
 
 #### 从本地文件夹安装
 
@@ -70,9 +70,9 @@ orca plugin install https://github.com/cjqza/orca-gitee
 orca plugin install https://gitee.com/cenziang/orca-gitee
 ```
 
-目前没有 `v0.1.0` 标签，因此按 README 当前提交安装：Orca 会安装默认分支（`master`）
+目前没有版本标签，因此按 README 当前提交安装：Orca 会安装默认分支（`master`）
 的最新提交，并固定到该 commit；此时请确认该提交与 README 描述一致。以后打了版本 tag，
-也可以写成 `orca plugin install <仓库地址>@v0.1.0`。首次安装同样需要
+也可以写成 `orca plugin install <仓库地址>@v0.2.0`。首次安装同样需要
 `--approve <fingerprint>`。
 
 ### 获取并配置 Gitee 私人令牌
@@ -80,7 +80,7 @@ orca plugin install https://gitee.com/cenziang/orca-gitee
 1. 登录 [gitee.com](https://gitee.com)，点右上角头像 → 设置 → 私人令牌，或直接打开
    <https://gitee.com/profile/personal_access_tokens>。
 2. 点「生成新令牌」，勾选企业 / 工作项相关权限。只查看工作项需要读权限；如果要在面板里
-   修改状态，还需要企业工作项的写权限。
+   修改状态或指派负责人，还需要企业工作项的写权限，以及读取企业成员列表的权限。
 3. 回到 Orca，打开右侧「Gitee 工作台」。第一次打开是引导页，把令牌粘贴到
    「私人访问令牌」，点「保存并连接」。
 4. 企业标识默认 `whxunw`。如果所在企业不是这个，到
@@ -99,6 +99,13 @@ orca plugin install https://gitee.com/cenziang/orca-gitee
 - 点击整行进入详情，可以查看编号、标题、项目、责任人、计划时间和描述（纯文本保留换行）。
 - 详情内可把状态改为 待处理（open）、进行中（progressing）、已完成（closed）。保存中
   下拉框和按钮会禁用，失败会显示可读错误。
+- 详情里的「指派」区可以把工作项指派给负责人：
+  - 「指派给我」一键指派给当前令牌对应的用户；
+  - 「指派给成员」展开可搜索的企业成员选择器，按姓名或登录名过滤，选中即指派。
+  - 指派成功后重新读取详情，刷新当前列表和状态栏；操作中按钮和成员项会禁用，失败会显示
+    可读错误。成员列表在 worker 内按企业缓存 5 分钟。
+  - 指派给其他人后，该项不再属于「未指派或由我负责」，刷新后会从未完成视图里消失，这是
+    预期行为。
 - 详情右上角「在浏览器打开」会跳到 e.gitee.com 对应工作项。只有点击按钮才会打开浏览器。
 - 状态栏「Gitee N」显示未完成视图的数量，刷新后更新。
 
@@ -191,14 +198,25 @@ worker 的调用顺序：
 `https://e.gitee.com/{enterprise}/issues/table?issue={ident}`（没有 ident 时回退到
 `https://e.gitee.com/{enterprise}/issues`），不使用未登录会 401 的 gitee.com dashboard 链接。
 
-详情与改状态：
+详情、改状态与指派：
 
 - `GET /api/v5/enterprises/{enterprise}/issues/{number}` 读取详情；`body` 作为纯文本展示，
   `program.name`、`plan_started_at`、`deadline`、`issue_state_detail.title` 用于详情字段。
 - `PATCH /api/v5/enterprises/{enterprise}/issues/{number}` 使用
   `application/x-www-form-urlencoded`，`access_token` 和 `state` 都放在请求体；插件只接受
   `open`、`progressing`、`closed` 三种状态，其他值直接拒绝且不发请求。
-- 保存中禁用状态下拉框和保存按钮；成功后重新读取详情并刷新当前列表。
+- 改状态的 PATCH 只带 `state`；保存中禁用状态下拉框和保存按钮，成功后重新读取详情并刷新
+  当前列表。
+- `GET /api/v5/enterprises/{enterprise}/members` 分页读取企业成员（`per_page=100`，
+  最多 10 页 1000 人，短页即停止），归一化为 `{ id, login, name, avatarUrl }`，按 `login`
+  去重。成员列表在 worker 内按企业缓存 5 分钟；缓存键不含令牌，保存或清除令牌时清空缓存。
+- 指派同样使用上面的工作项 PATCH，表单只带 `assignee=<login>`（多个负责人用英文逗号分隔，
+  本插件每次只写一个）。「指派给我」先用 `GET /api/v5/user` 取当前用户的 `login`，再把
+  该登录名写入 `assignee`；选择成员时直接使用成员列表里的 `login`。
+- 只发送 `assignee` 是有意为之：社区反馈省略 `title`、`repo` 等字段时曾出现标题被清空的
+  情况，因此不发送空值字段。插件不提供「取消指派」。
+- 指派成功后重新读取详情、刷新当前列表；如果当前不在「未完成」视图，再单独刷新状态栏
+  计数。失败沿用结构化错误，保存中禁用重复点击。
 
 网络或鉴权失败返回结构化错误 `{ code, message }`；Gitee 的 `{"messages":[...]}` 错误体
 会拼进 `message`，方便直接看到接口说明。常见 code：
@@ -209,7 +227,8 @@ worker 的调用顺序：
 ### 其他技术限制
 
 - 面板不能直接访问网络，也不能 iframe 嵌入 e.gitee.com；所有联网都由 worker 完成。
-- 除修改工作项状态外只读：不创建或删除工作项，也不会登录任何网站。
+- 除修改工作项状态与指派负责人外只读：不创建或删除工作项，也不会登录任何网站。指派目前
+  只支持设置一个负责人，不支持取消指派或多负责人。
 - 不同企业部署可能对 `assignee` 参数、权限范围和工作项 URL 的处理不同；遇到 403/404
   时请检查企业标识、令牌权限和当前用户是否属于该企业。
 - 工作项详情 URL 的 e.gitee.com 路径并非官方公开文档的一部分；插件始终用解析出的

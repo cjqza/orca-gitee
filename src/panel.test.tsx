@@ -3,6 +3,7 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 import type {
   GiteeIssue,
+  IssueAssignee,
   IssueDetail,
   IssueStateValue,
   IssueView,
@@ -362,6 +363,133 @@ test('shows the 500-item cap when the worker reports truncation', async () => {
 
   const view = await mount(panel, { host })
   assert.ok(view.find({ text: /仅显示前 500 条/ }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('assigns the detail work item to me and refreshes detail and list', async () => {
+  let currentAssignee: IssueAssignee | null = null
+  let detailRequests = 0
+  let listRequests = 0
+  const assigned: { number: string; login: string }[] = []
+  const host = mockHost({
+    requests: {
+      'gitee.status': configuredStatus(),
+      'gitee.issues': ({ view }) => {
+        listRequests++
+        return listFor(view)
+      },
+      'gitee.issueDetail': ({ number }) => {
+        detailRequests++
+        return {
+          ok: true,
+          detail: detailFor(number, 'open', { assignee: currentAssignee })
+        }
+      },
+      'gitee.setAssignee': ({ number, login }) => {
+        assigned.push({ number, login })
+        currentAssignee = ALICE
+        return { ok: true, assignee: ALICE }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.press({ text: /未指派的工作项/ })
+  const listsBefore = listRequests
+  const detailsBefore = detailRequests
+
+  await view.press({ text: '指派给我' })
+
+  assert.deepEqual(assigned, [{ number: 'I1', login: '' }])
+  assert.ok(view.find({ text: '已指派给 Alice。' }))
+  const infoItems = view.find({ type: 'KeyValue' })?.props.items as
+    | readonly { label: string; value: unknown }[]
+    | undefined
+  assert.equal(infoItems?.find((item) => item.label === '责任人')?.value, '我')
+  assert.ok(listRequests > listsBefore)
+  assert.ok(detailRequests > detailsBefore)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('opens the member picker, filters members and assigns to the chosen one', async () => {
+  let currentAssignee: IssueAssignee | null = null
+  const assigned: { number: string; login: string; name?: string; id?: string }[] = []
+  const host = mockHost({
+    requests: {
+      'gitee.status': configuredStatus(),
+      'gitee.issues': ({ view }) => listFor(view),
+      'gitee.issueDetail': ({ number }) => ({
+        ok: true,
+        detail: detailFor(number, 'open', { assignee: currentAssignee })
+      }),
+      'gitee.members': {
+        ok: true,
+        members: [
+          { id: ALICE.id, login: ALICE.login, name: ALICE.name, avatarUrl: null },
+          { id: BOB.id, login: BOB.login, name: BOB.name, avatarUrl: null }
+        ],
+        fetchedAt: 1_765_000_000_000,
+        cached: false,
+        truncated: false
+      },
+      'gitee.setAssignee': (input) => {
+        assigned.push(input)
+        currentAssignee = BOB
+        return { ok: true, assignee: BOB }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.press({ text: /未指派的工作项/ })
+  await view.press({ text: '指派给成员' })
+
+  assert.ok(view.find({ text: /Alice/ }))
+  assert.ok(view.find({ text: /Bob/ }))
+
+  await view.type({ label: '搜索成员' }, 'bo')
+  assert.ok(view.find({ text: /Bob/ }))
+  assert.equal(view.find({ text: /Alice/ }), null)
+
+  await view.press({ text: /Bob/ })
+
+  assert.deepEqual(assigned, [
+    { number: 'I1', login: 'bob', name: 'Bob', id: '900001' }
+  ])
+  assert.ok(view.find({ text: '已指派给 Bob。' }))
+  const infoItems = view.find({ type: 'KeyValue' })?.props.items as
+    | readonly { label: string; value: unknown }[]
+    | undefined
+  assert.equal(infoItems?.find((item) => item.label === '责任人')?.value, 'Bob')
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('shows a readable error when assigning fails', async () => {
+  const host = mockHost({
+    requests: {
+      'gitee.status': configuredStatus(),
+      'gitee.issues': ({ view }) => listFor(view),
+      'gitee.issueDetail': ({ number }) => ({ ok: true, detail: detailFor(number) }),
+      'gitee.setAssignee': {
+        ok: false,
+        error: { code: 'invalid_token', message: 'Gitee 令牌无效或已过期。' }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.press({ text: /未指派的工作项/ })
+  await view.press({ text: '指派给我' })
+
+  assert.equal(view.find({ type: 'Callout' })?.props.title, '指派失败')
+  assert.ok(view.find({ text: /Gitee 令牌无效或已过期/ }))
+  // The failed assignment must not stay in a pending state.
+  assert.equal(view.find({ text: '指派给我' })?.disabled, false)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })

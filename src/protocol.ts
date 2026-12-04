@@ -66,11 +66,44 @@ export type IssueDetail = {
   url: string
 }
 
+/** One member of the enterprise, as the assignee picker needs it. */
+export type EnterpriseMember = {
+  id: string
+  /** Gitee login (the personal space address); this is what the assignee PATCH takes. */
+  login: string
+  name: string
+  avatarUrl: string | null
+}
+
 export type DetailResult =
   | { ok: true; detail: IssueDetail }
   | { ok: false; error: GiteeError }
 
 export type SaveStateResult = { ok: true } | { ok: false; error: GiteeError }
+
+export type AssigneeSuccess = {
+  ok: true
+  /** The responsible user the PATCH was sent for. */
+  assignee: IssueAssignee
+}
+
+export type SaveAssigneeResult = AssigneeSuccess | { ok: false; error: GiteeError }
+
+export type MembersSuccess = {
+  ok: true
+  members: EnterpriseMember[]
+  /** When the member list was fetched, in epoch milliseconds. */
+  fetchedAt: number
+  /** True when the worker answered from its five-minute cache. */
+  cached: boolean
+  /** True when the last member page was full, so the list may be incomplete. */
+  truncated: boolean
+}
+
+export type MembersResult = MembersSuccess | { ok: false; error: GiteeError }
+
+/** Refreshes the status bar count after an assignment made outside the open view. */
+export type RefreshStatusResult = { ok: true }
 
 export type IssueListSuccess = {
   ok: true
@@ -121,5 +154,17 @@ declare module 'orca' {
       input: { number: string; state: IssueStateValue }
       output: SaveStateResult
     }
+    /** Lists the enterprise's members, paged in the worker and cached for five minutes. */
+    'gitee.members': { input?: Record<string, never>; output: MembersResult }
+    /**
+     * Assigns one work item with a form-encoded PATCH that carries only `assignee`.
+     * An empty `login` assigns to the token user; `name` and `id` are display hints.
+     */
+    'gitee.setAssignee': {
+      input: { number: string; login: string; name?: string; id?: string }
+      output: SaveAssigneeResult
+    }
+    /** Recounts the open view for the status bar after an assignment. */
+    'gitee.refreshStatus': { input?: Record<string, never>; output: RefreshStatusResult }
   }
 }
