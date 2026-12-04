@@ -5,6 +5,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   ClearTokenResult,
   DetailResult,
+  EnterpriseMember,
   GiteeError,
   GiteeErrorCode,
   GiteeIssue,
@@ -14,6 +15,9 @@ import type {
   IssueStateValue,
   IssueView,
   IssuesResult,
+  MembersResult,
+  RefreshStatusResult,
+  SaveAssigneeResult,
   SaveStateResult,
   SaveTokenResult,
   StatusOutput,
@@ -28,8 +32,24 @@ const PAGE_SIZE = 100
 const MAX_PAGES = 5
 const MAX_ITEMS = PAGE_SIZE * MAX_PAGES
 const REQUEST_TIMEOUT_MS = 15_000
+const USER_AGENT = 'orca-gitee-workbench/0.2.0'
+const MEMBER_PAGE_SIZE = 100
+const MAX_MEMBER_PAGES = 10
+const MEMBERS_CACHE_TTL_MS = 5 * 60 * 1000
 
 type RawIssue = Record<string, unknown>
+
+/**
+ * Enterprise members, cached per enterprise for five minutes. The token is never part of the
+ * key or the value; the cache is cleared whenever the stored token changes.
+ */
+type MembersCacheEntry = {
+  at: number
+  members: EnterpriseMember[]
+  truncated: boolean
+}
+
+const membersCache = new Map<string, MembersCacheEntry>()
 
 class ApiFailure extends Error {
   readonly code: GiteeErrorCode
@@ -163,7 +183,7 @@ async function apiGet(
   try {
     response = await fetch(url.toString(), {
       method: 'GET',
-      headers: { Accept: 'application/json', 'User-Agent': 'orca-gitee-workbench/0.1.0' },
+      headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     })
   } catch (error) {
@@ -190,7 +210,7 @@ async function apiPatchForm(
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': 'orca-gitee-workbench/0.1.0'
+        'User-Agent': USER_AGENT
       },
       body: body.toString(),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
@@ -447,6 +467,150 @@ function settingString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
 
+function noTokenError(): GiteeError {
+  return {
+    code: 'no_token',
+    message: '尚未配置 Gitee 私人访问令牌。请先生成令牌并保存。'
+  }
+}
+
+function normalizeMember(raw: RawIssue): EnterpriseMember | null {
+  const login = asString(raw.login) || asString(raw.username)
+  if (!login) return null
+  return {
+    id: asId(raw.id) || login,
+    login,
+    name: asString(raw.name) || asString(raw.nickname) || login,
+    avatarUrl: asString(raw.avatar_url) || asString(raw.avatar) || null
+  }
+}
+
+async function fetchEnterpriseMemberPage(
+  token: string,
+  enterprise: string,
+  page: number
+): Promise<RawIssue[]> {
+  const body = await apiGet(`/enterprises/${encodeURIComponent(enterprise)}/members`, token, {
+    per_page: String(MEMBER_PAGE_SIZE),
+    page: String(page)
+  })
+
+  if (Array.isArray(body)) return body.filter(isRecord)
+  if (isRecord(body)) {
+    const listed = body.members ?? body.items
+    if (Array.isArray(listed)) return listed.filter(isRecord)
+    const message = upstreamMessage(body)
+    if (message) throw new ApiFailure('api_error', `Gitee 接口返回错误：${message}`)
+  }
+  return []
+}
+
+/** Reads member pages until a short one, so the picker holds the whole enterprise. */
+async function fetchAllMembers(
+  token: string,
+  enterprise: string
+): Promise<{ items: RawIssue[]; truncated: boolean }> {
+  const items: RawIssue[] = []
+  for (let page = 1; page <= MAX_MEMBER_PAGES; page++) {
+    const batch = await fetchEnterpriseMemberPage(token, enterprise, page)
+    items.push(...batch)
+    if (batch.length < MEMBER_PAGE_SIZE) return { items, truncated: false }
+  }
+  return { items, truncated: true }
+}
+
+async function loadMembers(orca: OrcaWorkerApi): Promise<MembersResult> {
+  try {
+    const token = await readToken(orca)
+    if (!token) return { ok: false, error: noTokenError() }
+
+    const settings = await orca.settings.get()
+    const enterprise = settingString(settings.enterprise) || DEFAULT_ENTERPRISE
+
+    const cached = membersCache.get(enterprise)
+    if (cached && Date.now() - cached.at < MEMBERS_CACHE_TTL_MS) {
+      return {
+        ok: true,
+        members: cached.members,
+        fetchedAt: cached.at,
+        cached: true,
+        truncated: cached.truncated
+      }
+    }
+
+    const { items, truncated } = await fetchAllMembers(token, enterprise)
+    const members: EnterpriseMember[] = []
+    const seen = new Set<string>()
+    for (const raw of items) {
+      const member = normalizeMember(raw)
+      if (!member) continue
+      const loginKey = member.login.toLowerCase()
+      if (seen.has(loginKey)) continue
+      seen.add(loginKey)
+      members.push(member)
+    }
+
+    const at = Date.now()
+    membersCache.set(enterprise, { at, members, truncated })
+    return { ok: true, members, fetchedAt: at, cached: false, truncated }
+  } catch (failure) {
+    return { ok: false, error: toPublicError(failure) }
+  }
+}
+
+/** Commas would assign several people; whitespace cannot be part of a Gitee login either. */
+function hasInvalidLoginCharacters(login: string): boolean {
+  return /[\s,，]/.test(login)
+}
+
+async function setIssueAssignee(
+  orca: OrcaWorkerApi,
+  rawNumber: string,
+  rawLogin: unknown,
+  rawName: unknown,
+  rawId: unknown
+): Promise<SaveAssigneeResult> {
+  const number = rawNumber.trim()
+  if (!number) {
+    return {
+      ok: false,
+      error: { code: 'invalid_params', message: '工作项编号不能为空。' }
+    }
+  }
+
+  const login = asString(rawLogin)
+  if (hasInvalidLoginCharacters(login)) {
+    return {
+      ok: false,
+      error: { code: 'invalid_params', message: '负责人登录名不能包含空格或逗号。' }
+    }
+  }
+
+  try {
+    const token = await readToken(orca)
+    if (!token) return { ok: false, error: noTokenError() }
+
+    const settings = await orca.settings.get()
+    const enterprise = settingString(settings.enterprise) || DEFAULT_ENTERPRISE
+
+    // An empty login means "assign to me": the worker resolves the token user's login itself.
+    const assignee: IssueAssignee = login
+      ? { id: asString(rawId), login, name: asString(rawName) || login }
+      : await getCurrentUser(token)
+
+    // Only `assignee` is sent: like the state PATCH, omitting `title` and `repo` keeps them as
+    // they are, whereas sending empty values has been reported to clear the work item's title.
+    await apiPatchForm(
+      `/enterprises/${encodeURIComponent(enterprise)}/issues/${encodeURIComponent(number)}`,
+      token,
+      { assignee: assignee.login }
+    )
+    return { ok: true, assignee }
+  } catch (failure) {
+    return { ok: false, error: toPublicError(failure) }
+  }
+}
+
 async function readToken(orca: OrcaWorkerApi): Promise<string> {
   try {
     const value = await orca.secrets.get(TOKEN_KEY)
@@ -692,6 +856,8 @@ async function saveToken(orca: OrcaWorkerApi, rawToken: string): Promise<SaveTok
       }
       throw failure
     }
+    // Members are read with the token, so a new token may see a different list.
+    membersCache.clear()
 
     return { ok: true, status: await buildStatus(orca) }
   } catch (failure) {
@@ -702,6 +868,7 @@ async function saveToken(orca: OrcaWorkerApi, rawToken: string): Promise<SaveTok
 async function clearToken(orca: OrcaWorkerApi): Promise<ClearTokenResult> {
   try {
     await orca.secrets.delete(TOKEN_KEY)
+    membersCache.clear()
     await updateStatusBar(orca, null, { code: 'no_token', message: '尚未配置 Gitee 私人访问令牌。' })
     return { ok: true, status: await buildStatus(orca) }
   } catch (failure) {
@@ -739,6 +906,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('gitee.setIssueState', ({ number, state }) =>
     setIssueState(orca, number, state)
   )
+  orca.panels.handle('gitee.members', () => loadMembers(orca))
+  orca.panels.handle('gitee.setAssignee', ({ number, login, name, id }) =>
+    setIssueAssignee(orca, number, login, name, id)
+  )
+  // Used after an assignment made from the mine/closed tabs: only the open view feeds the
+  // status bar, so recount it without disturbing the visible list.
+  orca.panels.handle('gitee.refreshStatus', async (): Promise<RefreshStatusResult> => {
+    await refreshStatusBar(orca)
+    return { ok: true }
+  })
 
   // The worker is kept running because of the status bar item; refresh its count on start.
   void refreshStatusBar(orca).catch((failure: unknown) => {

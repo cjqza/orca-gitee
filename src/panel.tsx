@@ -30,6 +30,7 @@ import {
   type Tone
 } from 'orca'
 import type {
+  EnterpriseMember,
   GiteeError,
   GiteeErrorCode,
   GiteeIssue,
@@ -42,6 +43,7 @@ import type {
 
 const TOKEN_PAGE = 'https://gitee.com/profile/personal_access_tokens'
 const STATUS_TITLE = 'Gitee 工作台'
+const MEMBER_RESULT_LIMIT = 50
 const STATE_OPTIONS = [
   { value: 'open', label: '待处理 (open)' },
   { value: 'progressing', label: '进行中 (progressing)' },
@@ -69,6 +71,15 @@ const selectedState = atom<IssueStateValue>('open')
 // cleared whenever a detail is opened or the person goes back to the list.
 const savingState = atom('gitee.saving', false, { persist: 'plugin' })
 const stateSaveError = atom<string | null>(null)
+const members = atom<EnterpriseMember[]>([])
+const membersPhase = atom<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const membersError = atom<GiteeError | null>(null)
+const membersTruncated = atom(false)
+const memberQuery = atom('')
+const pickerOpen = atom(false)
+const assigning = atom(false)
+const assignError = atom<string | null>(null)
+const assignNotice = atom<string | null>(null)
 const tokenDraft = atom('')
 const saving = atom(false)
 const saveError = atom<string | null>(null)
@@ -192,6 +203,24 @@ function hasPlan(startedAt: string | null, deadline: string | null): boolean {
   return shortDate(startedAt) !== '' || shortDate(deadline) !== ''
 }
 
+function filterMembers(list: EnterpriseMember[], query: string): EnterpriseMember[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return list
+  return list.filter(
+    (member) =>
+      member.login.toLowerCase().includes(needle) || member.name.toLowerCase().includes(needle)
+  )
+}
+
+/** Clears the assignment picker whenever the detail view changes, like the state draft. */
+function resetAssignmentUi(): void {
+  set(pickerOpen, false)
+  set(memberQuery, '')
+  set(assigning, false)
+  set(assignError, null)
+  set(assignNotice, null)
+}
+
 function emptyStateTitle(view: IssueView): string {
   if (view === 'mine') return '没有分配给你的工作项'
   if (view === 'closed') return '没有已完成的工作项'
@@ -302,6 +331,7 @@ function openDetail(number: string): void {
   }
   set(savingState, false)
   set(stateSaveError, null)
+  resetAssignmentUi()
   set(detailNumber, number)
   set(detail, null)
   set(detailPhase, 'loading')
@@ -316,6 +346,82 @@ function backToList(): void {
   set(detailError, null)
   set(stateSaveError, null)
   set(savingState, false)
+  resetAssignmentUi()
+}
+
+async function loadMembers(): Promise<void> {
+  if (read(membersPhase) === 'loading') return
+  set(membersPhase, 'loading')
+  set(membersError, null)
+  try {
+    const result = await plugin.request('gitee.members', undefined, {
+      signal: panelSignal,
+      timeoutMs: 30_000
+    })
+    if (!result.ok) {
+      set(membersError, result.error)
+      set(membersPhase, 'error')
+      return
+    }
+    set(members, result.members)
+    set(membersTruncated, result.truncated)
+    set(membersPhase, 'ready')
+  } catch (failure) {
+    set(membersError, toGiteeError(failure))
+    set(membersPhase, 'error')
+  }
+}
+
+function togglePicker(): void {
+  if (read(assigning)) return
+  if (read(pickerOpen)) {
+    set(pickerOpen, false)
+    return
+  }
+  set(pickerOpen, true)
+  set(assignError, null)
+  set(assignNotice, null)
+  if (read(membersPhase) !== 'ready') void loadMembers()
+}
+
+/** An empty login means the worker assigns to the token user; a member sends their login. */
+async function assignIssue(login: string, name?: string, id?: string): Promise<void> {
+  const number = read(detailNumber)
+  if (!number || read(assigning)) return
+  set(assigning, true)
+  set(assignError, null)
+  set(assignNotice, null)
+  // Omit the display hints when unknown: a request must stay plain JSON.
+  const input: { number: string; login: string; name?: string; id?: string } = { number, login }
+  if (name !== undefined) input.name = name
+  if (id !== undefined) input.id = id
+  try {
+    const result = await plugin.request('gitee.setAssignee', input, {
+      signal: panelSignal,
+      timeoutMs: 30_000
+    })
+    if (!result.ok) {
+      set(assignError, result.error.message)
+      return
+    }
+    // The person may have returned to the list while the request was in flight.
+    if (read(detailNumber) !== number) return
+    set(assignNotice, `已指派给 ${result.assignee.name || result.assignee.login}。`)
+    set(pickerOpen, false)
+    set(memberQuery, '')
+    await loadDetail(number)
+    void loadIssues(read(tab))
+    if (read(tab) !== 'open') {
+      // The open view feeds the status bar; the mine/closed list reload does not touch it.
+      void plugin
+        .request('gitee.refreshStatus', undefined, { signal: panelSignal })
+        .catch(() => undefined)
+    }
+  } catch (failure) {
+    set(assignError, toGiteeError(failure).message)
+  } finally {
+    set(assigning, false)
+  }
 }
 
 async function saveState(): Promise<void> {
@@ -410,6 +516,7 @@ async function clearToken(): Promise<void> {
     set(detailError, null)
     set(stateSaveError, null)
     set(savingState, false)
+    resetAssignmentUi()
   } catch (failure) {
     set(saveError, toGiteeError(failure).message)
   } finally {
@@ -482,6 +589,15 @@ export default function Panel(): OrcaNode {
   const draftState = read(selectedState)
   const isSavingState = read(savingState)
   const saveStateMessage = read(stateSaveError)
+  const memberList = read(members)
+  const memberListPhase = read(membersPhase)
+  const memberListError = read(membersError)
+  const memberListTruncated = read(membersTruncated)
+  const memberSearch = read(memberQuery)
+  const isPickerOpen = read(pickerOpen)
+  const isAssigning = read(assigning)
+  const assignMessage = read(assignError)
+  const assignInfo = read(assignNotice)
   const draft = read(tokenDraft)
   const isSaving = read(saving)
   const saveMessage = read(saveError)
@@ -631,6 +747,8 @@ export default function Panel(): OrcaNode {
     } else if (currentDetail) {
       const responsible = responsibleFor(currentDetail.assignee, meId, meLogin)
       const lines = currentDetail.body.length > 0 ? currentDetail.body.split(/\r?\n/) : []
+      const memberMatches = filterMembers(memberList, memberSearch)
+      const currentAssigneeLogin = (currentDetail.assignee?.login ?? '').toLowerCase()
       detailContent = (
         <Stack gap="md">
           <Stack gap="xs">
@@ -652,6 +770,96 @@ export default function Panel(): OrcaNode {
               { label: '状态', value: currentDetail.stateLabel }
             ]}
           />
+          <Separator />
+          <Stack gap="xs">
+            <Text weight="semibold" size="sm">
+              指派
+            </Text>
+            <Row gap="xs" wrap>
+              <Button
+                icon="agent"
+                disabled={isAssigning}
+                onPress={() => {
+                  void assignIssue('')
+                }}
+              >
+                {isAssigning ? '正在指派…' : '指派给我'}
+              </Button>
+              <Button
+                variant="outline"
+                icon="search"
+                disabled={isAssigning}
+                onPress={togglePicker}
+              >
+                {isPickerOpen ? '收起成员列表' : '指派给成员'}
+              </Button>
+            </Row>
+            {assignInfo ? (
+              <Text size="xs" tone="success">
+                {assignInfo}
+              </Text>
+            ) : null}
+            {isPickerOpen ? (
+              <Stack gap="xs">
+                <Input
+                  label="搜索成员"
+                  labelHidden
+                  type="search"
+                  placeholder="搜索成员姓名或登录名"
+                  value={memberSearch}
+                  disabled={isAssigning}
+                  onChange={(value) => set(memberQuery, value)}
+                />
+                {memberListPhase === 'loading' ? (
+                  <LoadingBlock text="正在加载企业成员…" />
+                ) : memberListPhase === 'error' && memberListError ? (
+                  <ErrorBlock
+                    error={memberListError}
+                    onRetry={() => {
+                      void loadMembers()
+                    }}
+                  />
+                ) : memberMatches.length === 0 ? (
+                  <Text muted size="sm">
+                    {memberList.length === 0 ? '企业没有可指派的成员。' : '没有匹配的成员。'}
+                  </Text>
+                ) : (
+                  <Stack gap="xs">
+                    <List label="企业成员">
+                      {memberMatches.slice(0, MEMBER_RESULT_LIMIT).map((member) => (
+                        <ListItem
+                          key={member.login}
+                          title={member.name}
+                          description={member.login}
+                          icon="agent"
+                          current={member.login.toLowerCase() === currentAssigneeLogin}
+                          disabled={isAssigning}
+                          onPress={() => {
+                            void assignIssue(member.login, member.name, member.id)
+                          }}
+                        />
+                      ))}
+                    </List>
+                    {memberMatches.length > MEMBER_RESULT_LIMIT ? (
+                      <Text muted size="xs">
+                        仅显示前 {MEMBER_RESULT_LIMIT} 名匹配成员，请继续输入缩小范围。
+                      </Text>
+                    ) : null}
+                    {memberListTruncated ? (
+                      <Text muted size="xs">
+                        企业成员过多，已加载的列表可能不完整。
+                      </Text>
+                    ) : null}
+                  </Stack>
+                )}
+              </Stack>
+            ) : null}
+            {assignMessage ? (
+              <Callout tone="danger" icon="error" title="指派失败">
+                <Text size="sm">{assignMessage}</Text>
+              </Callout>
+            ) : null}
+          </Stack>
           <Separator />
           <Stack gap="xs">
             <Text weight="semibold" size="sm">
