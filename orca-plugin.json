@@ -2,7 +2,8 @@
   "manifestVersion": 2,
   "id": "gitee-workbench",
   "name": "Gitee 工作台",
-  "version": "0.2.0",
+  "version": "0.2.1",
+  "license": "MIT",
   "description": "在 Orca 侧边栏查看指派给当前用户的 Gitee 企业工作项。",
   "engines": {
     "orca": ">=1.4.248"
