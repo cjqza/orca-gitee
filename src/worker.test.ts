@@ -1,4 +1,6 @@
 // Runs src/worker.ts's activate(orca) with the orca object Orca passes, over a mock host.
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import * as main from './worker'
@@ -13,6 +15,22 @@ import type {
 
 const ALICE = { id: 17474504, login: 'alice', name: 'Alice' }
 const BOB = { id: 900001, login: 'bob', name: 'Bob' }
+
+type PluginManifest = {
+  version: string
+  capabilities: { kind: string }[]
+  contributes: {
+    panels?: { id: string }[]
+    statusBarItems?: { id: string }[]
+    settings?: { key: string }[]
+  }
+}
+
+/** The real manifest, so a host API call the test exercises must stay declared there too. */
+function readManifest(): PluginManifest {
+  const path = fileURLToPath(new URL('../orca-plugin.json', import.meta.url))
+  return JSON.parse(readFileSync(path, 'utf8')) as PluginManifest
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -1002,6 +1020,69 @@ test('sends one end-of-day reminder with counts and records the local date', asy
     assert.equal(storage.get('reminder.lastDate'), '2026-12-08')
   } finally {
     fetchMock.restore()
+  }
+})
+
+test('the end-of-day reminder only uses host APIs the manifest declares', async () => {
+  const manifest = readManifest()
+  const capabilities = manifest.capabilities.map((capability) => capability.kind)
+
+  // Every capability this path relies on must be declared: storage:own keeps the last reminder
+  // date, and the real Orca host refuses orca.storage.* without it (v0.3.0 shipped without it).
+  for (const kind of ['settings:own', 'secrets:own', 'notifications:show', 'storage:own']) {
+    assert.ok(capabilities.includes(kind), `orca-plugin.json must declare ${kind}`)
+  }
+  assert.ok(manifest.contributes.panels?.some((panel) => panel.id === 'gitee-workbench'))
+  assert.ok(
+    manifest.contributes.statusBarItems?.some((item) => item.id === 'open-issues'),
+    'statusBar.update needs the open-issues contribution'
+  )
+  for (const key of ['enterprise', 'reminderEnabled', 'reminderTime', 'reminderDays']) {
+    assert.ok(
+      manifest.contributes.settings?.some((setting) => setting.key === key),
+      `orca-plugin.json must declare the ${key} setting`
+    )
+  }
+
+  // mockHost enforces these capabilities exactly as Orca does, so a call the manifest does not
+  // declare is refused here — unlike a hand-written stand-in that answers anything.
+  const host = mockHost({
+    capabilities,
+    settings: {
+      enterprise: 'whxunw',
+      reminderEnabled: true,
+      reminderTime: '17:30',
+      reminderDays: '1,2,3,4,5'
+    }
+  })
+
+  // Capture the OrcaWorkerApi activate() receives, so the timer's entry point can run at a
+  // chosen local time. No token is stored, so the reminder skips the Gitee request.
+  let api: OrcaWorkerApi | undefined
+  const module = {
+    default: (orca: OrcaWorkerApi) => {
+      api = orca
+      return main.default(orca)
+    },
+    deactivate: main.deactivate
+  }
+  const worker = await mountWorker(module, { host })
+  try {
+    if (!api) assert.fail('activate(orca) did not receive the worker API')
+    // Monday 2026-12-07 17:30 local time is inside the default reminder window.
+    await main.checkEndOfDayReminder(api, new Date(2026, 11, 7, 17, 30, 0, 0))
+
+    const notifications = host.callsOf('notifications.show')
+    assert.equal(notifications.length, 1)
+    assert.deepEqual(notifications[0], {
+      title: 'Gitee 下班提醒',
+      body: '要下班了，记得确认今天的 Gitee 工作项进度，避免逾期。'
+    })
+    // The dedup key was written through the declared storage:own capability.
+    assert.equal(host.data().storage['reminder.lastDate'], '2026-12-07')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
   }
 })
 
