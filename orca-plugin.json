@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "gitee-workbench",
   "name": "Gitee 工作台",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "license": "MIT",
   "description": "在 Orca 侧边栏查看指派给当前用户的 Gitee 企业工作项。",
   "engines": {
@@ -29,6 +29,27 @@
         "type": "string",
         "default": "whxunw",
         "placeholder": "whxunw"
+      },
+      {
+        "key": "reminderEnabled",
+        "title": "下班提醒",
+        "description": "在设定的时间提醒确认 Gitee 工作项进度，防止任务逾期。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "reminderTime",
+        "title": "提醒时间",
+        "description": "24 小时制 HH:MM，按本机时区，例如 17:30。",
+        "type": "string",
+        "default": "17:30"
+      },
+      {
+        "key": "reminderDays",
+        "title": "提醒星期",
+        "description": "1=周一 … 7=周日，逗号分隔，例如 1,2,3,4,5；留空表示每天。",
+        "type": "string",
+        "default": "1,2,3,4,5"
       }
     ],
     "statusBarItems": [
@@ -47,6 +68,9 @@
     },
     {
       "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
     }
   ]
 }

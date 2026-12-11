@@ -22,7 +22,7 @@ Orca 右侧活动栏插件：读取 Gitee 企业未完成工作项、分配给�
 
 ### 安装方式
 
-仓库已发布到 GitHub，可以按下面的任一方式安装。当前版本号为 `0.2.0`，但还没有版本标签。
+仓库已发布到 GitHub，可以按下面的任一方式安装。当前版本号为 `0.3.0`，对应标签 `v0.3.0`。
 
 #### 从本地文件夹安装
 
@@ -44,7 +44,8 @@ Orca 右侧活动栏插件：读取 Gitee 企业未完成工作项、分配给�
    本插件使用 `trusted-worker`，需要以 Node worker 访问 Gitee API，并申请：
 
    - `secrets:own`：读写本插件自己的加密令牌；
-   - `settings:own`：读写本插件自己的设置。
+   - `settings:own`：读写本插件自己的设置；
+   - `notifications:show`：弹出桌面通知，用于下班提醒。
 
    它不会读取其他插件的 secrets 或 settings。
 4. 核对来源和权限后，带上同一个 fingerprint 重跑：
@@ -70,10 +71,9 @@ orca plugin install https://github.com/cjqza/orca-gitee
 orca plugin install https://gitee.com/cenziang/orca-gitee
 ```
 
-目前没有版本标签，因此按 README 当前提交安装：Orca 会安装默认分支（`master`）
-的最新提交，并固定到该 commit；此时请确认该提交与 README 描述一致。以后打了版本 tag，
-也可以写成 `orca plugin install <仓库地址>@v0.2.0`。首次安装同样需要
-`--approve <fingerprint>`。
+也可以固定到版本标签安装：`orca plugin install <仓库地址>@v0.3.0`。不写版本时，Orca 会
+安装默认分支（`master`）的最新提交，并固定到该 commit；此时请确认该提交与 README 描述
+一致。首次安装同样需要 `--approve <fingerprint>`。
 
 ### 获取并配置 Gitee 私人令牌
 
@@ -108,6 +108,23 @@ orca plugin install https://gitee.com/cenziang/orca-gitee
     预期行为。
 - 详情右上角「在浏览器打开」会跳到 e.gitee.com 对应工作项。只有点击按钮才会打开浏览器。
 - 状态栏「Gitee N」显示未完成视图的数量，刷新后更新。
+
+### 下班提醒
+
+- 默认在**工作日（周一至周五）17:30** 弹一条桌面通知，提醒确认当天的 Gitee 工作项进度，
+  防止任务逾期。
+- 打开 Orca 设置 → 插件 → Gitee 工作台，可以修改：
+  - 「下班提醒」开关（默认开启）；
+  - 「提醒时间」：24 小时制 `HH:MM`，按本机时区，例如 `17:30`；
+  - 「提醒星期」：`1`=周一 … `7`=周日，逗号分隔，例如 `1,2,3,4,5`；留空表示每天。
+- 提醒只在设定时间起的两小时窗口内触发，且同一自然日最多一次，避免电脑休眠或 Orca 关闭后
+  深夜补弹；当天已经提醒过后再改设置，也不会重复提醒。
+- 通知会尽量附带当前令牌用户的未完成工作项数量，以及其中计划时间（截止时间）已过期的数量；
+  没有配置令牌或网络失败时，退化为不带动计数的提醒。
+- 时间或星期格式非法时插件不会崩溃：当天跳过提醒，并在 worker 日志里给出警告。
+- 提醒需要 `notifications:show` 权限。从旧版本升级时审批指纹会变化，Orca 会拒绝更新并给出
+  新的 `--approve` 命令，确认后继续，这是预期行为。
+- 只有 Orca 正在运行且插件处于启用状态时才会提醒；Orca 关闭或插件停用期间不会补发。
 
 ### 更新与卸载
 

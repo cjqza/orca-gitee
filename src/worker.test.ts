@@ -1,5 +1,6 @@
 // Runs src/worker.ts's activate(orca) with the orca object Orca passes, over a mock host.
 import { assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
 import * as main from './worker'
 import type {
   DetailResult,
@@ -934,6 +935,72 @@ test('reports network failures as structured errors and stores no token', async 
     assert.deepEqual(host.data().secrets, {})
   } finally {
     await worker.deactivate()
+    fetchMock.restore()
+  }
+})
+
+test('sends one end-of-day reminder with counts and records the local date', async () => {
+  const fetchMock = installFetch((url) => {
+    if (url.pathname === '/api/v5/user') {
+      return jsonResponse({ id: 17474504, login: 'alice', name: 'Alice' })
+    }
+    if (url.pathname === '/api/v5/enterprises/whxunw/issues') {
+      assert.equal(url.searchParams.get('state'), 'open')
+      return jsonResponse([
+        rawIssue({ id: 61, number: 'I61', assignee: ALICE, deadline: '2026-12-04' }),
+        rawIssue({ id: 62, number: 'I62', assignee: ALICE, deadline: '2026-12-20' }),
+        rawIssue({ id: 63, number: 'I63', assignee: BOB, deadline: '2026-12-04' })
+      ])
+    }
+    throw new Error(`unexpected URL: ${url.toString()}`)
+  })
+
+  const storage = new Map<string, unknown>()
+  const notifications: { title?: string; body?: string }[] = []
+  // A minimal stand-in for the worker API: only the members the reminder reads or writes.
+  const api = {
+    settings: {
+      get: async () => ({
+        enterprise: 'whxunw',
+        reminderEnabled: true,
+        reminderTime: '17:30',
+        reminderDays: '1,2,3,4,5'
+      })
+    },
+    storage: {
+      get: async (key: string) => (storage.has(key) ? storage.get(key) : null),
+      set: async (key: string, value: unknown) => {
+        storage.set(key, value)
+      }
+    },
+    secrets: { get: async () => 'test-token' },
+    host: {
+      has: (method: string) => method === 'notifications.show',
+      call: async (_method: string, params: { title?: string; body?: string }) => {
+        notifications.push(params)
+        return { delivered: true }
+      }
+    },
+    log: () => {}
+  } as unknown as OrcaWorkerApi
+
+  try {
+    // Monday 2026-12-07, inside the default window.
+    await main.checkEndOfDayReminder(api, new Date(2026, 11, 7, 17, 30, 0, 0))
+    assert.equal(notifications.length, 1)
+    assert.equal(notifications[0]?.title, 'Gitee 下班提醒')
+    assert.match(notifications[0]?.body ?? '', /还有 2 项未完成，其中 1 项已逾期/)
+    assert.equal(storage.get('reminder.lastDate'), '2026-12-07')
+
+    // The same local day must not remind twice, even after a settings change.
+    await main.checkEndOfDayReminder(api, new Date(2026, 11, 7, 18, 0, 0, 0))
+    assert.equal(notifications.length, 1)
+
+    // The next day is a fresh reminder.
+    await main.checkEndOfDayReminder(api, new Date(2026, 11, 8, 17, 30, 0, 0))
+    assert.equal(notifications.length, 2)
+    assert.equal(storage.get('reminder.lastDate'), '2026-12-08')
+  } finally {
     fetchMock.restore()
   }
 })

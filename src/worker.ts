@@ -2,6 +2,16 @@
 // through the panel. Orca starts it on the panel's first plugin.request and keeps it running
 // while the plugin is enabled because the manifest contributes a status bar item.
 import type { OrcaWorkerApi } from 'orca/worker'
+import type { ReminderStats } from './reminder'
+import {
+  buildReminderBody,
+  DEFAULT_REMINDER_DAYS,
+  DEFAULT_REMINDER_TIME,
+  isDeadlineOverdue,
+  localDateKey,
+  reminderConfigWarning,
+  shouldRemind
+} from './reminder'
 import type {
   ClearTokenResult,
   DetailResult,
@@ -32,10 +42,13 @@ const PAGE_SIZE = 100
 const MAX_PAGES = 5
 const MAX_ITEMS = PAGE_SIZE * MAX_PAGES
 const REQUEST_TIMEOUT_MS = 15_000
-const USER_AGENT = 'orca-gitee-workbench/0.2.0'
+const USER_AGENT = 'orca-gitee-workbench/0.3.0'
 const MEMBER_PAGE_SIZE = 100
 const MAX_MEMBER_PAGES = 10
 const MEMBERS_CACHE_TTL_MS = 5 * 60 * 1000
+const REMINDER_CHECK_INTERVAL_MS = 30_000
+const REMINDER_LAST_DATE_KEY = 'reminder.lastDate'
+const REMINDER_TITLE = 'Gitee 下班提醒'
 
 type RawIssue = Record<string, unknown>
 
@@ -50,6 +63,12 @@ type MembersCacheEntry = {
 }
 
 const membersCache = new Map<string, MembersCacheEntry>()
+
+/** Worker-lifetime state for the end-of-day reminder; the timer is cleared in deactivate(). */
+let reminderTimer: ReturnType<typeof setInterval> | null = null
+let reminderCheckRunning = false
+let lastReminderWarning = ''
+let lastReminderError = ''
 
 class ApiFailure extends Error {
   readonly code: GiteeErrorCode
@@ -916,6 +935,95 @@ async function refreshStatusBar(orca: OrcaWorkerApi): Promise<void> {
   }
 }
 
+/**
+ * Counts the token user's open work items and how many are past their plan deadline. A missing
+ * token or a failed request yields null, so the reminder can still prompt without numbers.
+ */
+async function loadReminderStats(orca: OrcaWorkerApi): Promise<ReminderStats | null> {
+  try {
+    const token = await readToken(orca)
+    if (!token) return null
+
+    const settings = await orca.settings.get()
+    const enterprise = settingString(settings.enterprise) || DEFAULT_ENTERPRISE
+    const user = await getCurrentUser(token)
+    const pages = await fetchIssuePages(token, enterprise, 'open')
+    const mine = filterMine(pages.items, { id: user.id, login: user.login })
+    const now = Date.now()
+    const overdue = mine.filter((issue) => isDeadlineOverdue(asString(issue.deadline), now)).length
+    return { open: mine.length, overdue }
+  } catch (failure) {
+    const message = failure instanceof Error ? failure.message : String(failure)
+    orca.log(`读取下班提醒统计失败：${message}`)
+    return null
+  }
+}
+
+/**
+ * Runs every 30 seconds while the worker is alive. Settings are re-read on each pass so a change
+ * applies immediately. shouldRemind() keeps the reminder to one notification per local day.
+ */
+export async function checkEndOfDayReminder(
+  orca: OrcaWorkerApi,
+  now: Date = new Date()
+): Promise<void> {
+  if (reminderCheckRunning) return
+  reminderCheckRunning = true
+  try {
+    const settings = await orca.settings.get()
+    if (settings.reminderEnabled === false) return
+
+    const time =
+      typeof settings.reminderTime === 'string' ? settings.reminderTime : DEFAULT_REMINDER_TIME
+    const days =
+      typeof settings.reminderDays === 'string' ? settings.reminderDays : DEFAULT_REMINDER_DAYS
+
+    const warning = reminderConfigWarning(time, days)
+    if (warning) {
+      if (warning !== lastReminderWarning) {
+        lastReminderWarning = warning
+        // Malformed settings are not fatal: warn and skip the day rather than throw every tick.
+        console.warn(`[gitee-workbench] ${warning}`)
+        orca.log(`下班提醒设置无效：${warning}`)
+      }
+      return
+    }
+    lastReminderWarning = ''
+
+    const stored = await orca.storage.get(REMINDER_LAST_DATE_KEY)
+    const lastReminderDate = typeof stored === 'string' ? stored : null
+    if (!shouldRemind({ now, time, days, lastReminderDate })) return
+
+    if (!orca.host.has('notifications.show')) {
+      orca.log('当前 Orca 不支持 notifications.show，跳过下班提醒。')
+      return
+    }
+
+    const stats = await loadReminderStats(orca)
+    const body = buildReminderBody(stats)
+    await orca.host.call('notifications.show', { title: REMINDER_TITLE, body })
+    await orca.storage.set(REMINDER_LAST_DATE_KEY, localDateKey(now))
+    lastReminderError = ''
+    orca.log(`已发送下班提醒：${body}`)
+  } catch (failure) {
+    const message = failure instanceof Error ? failure.message : String(failure)
+    if (message !== lastReminderError) {
+      lastReminderError = message
+      orca.log(`下班提醒检查失败：${message}`)
+    }
+  } finally {
+    reminderCheckRunning = false
+  }
+}
+
+/** Orca stops the worker when the plugin is disabled; the timer must not outlive it. */
+export function deactivate(): void {
+  if (reminderTimer !== null) {
+    clearInterval(reminderTimer)
+    reminderTimer = null
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('gitee.status', () => buildStatus(orca))
   orca.panels.handle('gitee.saveToken', ({ token }) => saveToken(orca, token))
@@ -945,4 +1053,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const message = failure instanceof Error ? failure.message : String(failure)
     orca.log(`刷新 Gitee 状态栏失败：${message}`)
   })
+
+  // The status bar item keeps this worker alive; poll the local clock for the end-of-day reminder.
+  if (reminderTimer !== null) clearInterval(reminderTimer)
+  reminderTimer = setInterval(() => {
+    void checkEndOfDayReminder(orca)
+  }, REMINDER_CHECK_INTERVAL_MS)
 }
